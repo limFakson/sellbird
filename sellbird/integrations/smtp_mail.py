@@ -92,6 +92,7 @@ class SmtpImapProvider(MailProvider):
         self.imap_port = int(getattr(env, "imap_port", 993) or 993)
         self.imap_user = getattr(env, "imap_username", "") or self.smtp_user
         self.imap_pass = getattr(env, "imap_password", "") or self.smtp_pass
+        self._imap_disabled = False
 
     def is_configured(self) -> bool:
         return bool(self.smtp_host and self.smtp_user and self.smtp_pass)
@@ -141,10 +142,20 @@ class SmtpImapProvider(MailProvider):
         return SendResult(ok=True, message_id=message_id, thread_ref=message_id)
 
     async def get_replies(self, limit: int = 50) -> list[InboundMessage]:
+        if self._imap_disabled:
+            return []
         loop = asyncio.get_event_loop()
         try:
             return await loop.run_in_executor(None, self._fetch_unseen, limit)
         except Exception as e:
+            msg = str(e).lower()
+            if "enable imap" in msg or "imap access" in msg or "imap is disabled" in msg:
+                self._imap_disabled = True
+                logger.warning(
+                    "IMAP is disabled on this mailbox — reply reading skipped for this run. "
+                    "Enable IMAP in Gmail settings (or switch to provider: gmail) to read replies."
+                )
+                return []
             logger.error(f"IMAP fetch failed: {e}")
             return []
 

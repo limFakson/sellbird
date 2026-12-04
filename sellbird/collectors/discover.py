@@ -1459,6 +1459,160 @@ class ScavioSearch(ScavioProvider):
         return out
 
 
+class GooglePlaces(DiscoveryProvider):
+    """Google Maps Places API (New) — search Google Maps directly with your own key.
+
+    Uses the Text Search endpoint to find businesses by type and location,
+    returning name, phone, website, address, rating and review count straight
+    from Google Business Profiles. Up to 60 results per query (3 pages of 20).
+    """
+
+    key = "google_places"
+    label = "Google Places API"
+    kind = "listings"
+    needs_coordinates = True
+    blurb = ("Search Google Maps directly with your own API key. Returns "
+             "phone, website, address, rating and review count for every "
+             "business — up to 60 per search.")
+    cost_note = "$0.035 per request (Enterprise tier for phone + website fields)"
+    free_tier = "1,000 free requests/month ($200 monthly credit covers ~5,700)"
+    signup_url = "https://console.cloud.google.com/apis/library/places-backend.googleapis.com"
+    env_keys = ("google_maps_api_key",)
+    caveat = ("Requesting phone and website fields bills at the Enterprise "
+              "tier ($35/1k). Each page of 20 results is one request, so a "
+              "60-result query costs 3 requests (~$0.105).")
+
+    API = "https://places.googleapis.com/v1/places:searchText"
+    PAGE_SIZE = 20
+    MAX_PAGES = 3
+    COST_PER_REQUEST = 0.035
+
+    FIELD_MASK = ",".join((
+        "places.id",
+        "places.displayName",
+        "places.formattedAddress",
+        "places.nationalPhoneNumber",
+        "places.internationalPhoneNumber",
+        "places.websiteUri",
+        "places.rating",
+        "places.userRatingCount",
+        "places.types",
+        "places.businessStatus",
+        "places.googleMapsUri",
+    ))
+
+    def estimate(self, queries):
+        return sum(self.COST_PER_REQUEST * min(self.MAX_PAGES,
+                   max(1, -(-q.limit // self.PAGE_SIZE))) for q in queries)
+
+    async def fetch(self, client, env, query):
+        api_key = env.get("google_maps_api_key") or ""
+        headers = {
+            "Content-Type": "application/json",
+            "X-Goog-Api-Key": api_key,
+            "X-Goog-FieldMask": self.FIELD_MASK,
+        }
+
+        body = {"textQuery": query.keyword(), "pageSize": self.PAGE_SIZE}
+        if query.coordinate:
+            parts = [p.strip() for p in query.coordinate.split(",")]
+            if len(parts) >= 2:
+                try:
+                    lat, lng = float(parts[0]), float(parts[1])
+                    radius_km = float(parts[2]) if len(parts) > 2 and parts[2] else 40.0
+                except ValueError:
+                    lat = lng = radius_km = None
+                if lat is not None and -90 <= lat <= 90 and -180 <= lng <= 180:
+                    body["locationBias"] = {
+                        "circle": {
+                            "center": {"latitude": lat, "longitude": lng},
+                            "radius": min(max(radius_km * 1000, 100), 50000.0),
+                        }
+                    }
+
+        out = []
+        page_token = None
+        for page in range(self.MAX_PAGES):
+            if page_token:
+                body["pageToken"] = page_token
+            elif page > 0:
+                break
+
+            if self.last_cost + self.COST_PER_REQUEST > self.remaining_budget + 1e-12:
+                self.stop_reason = "budget reached"
+                break
+
+            try:
+                r = await client.post(self.API, headers=headers, json=body)
+            except httpx.HTTPError as exc:
+                if not out:
+                    raise RuntimeError(f"Google Places: request failed ({exc})") from None
+                self.last_error = str(exc)
+                self.complete = False
+                break
+
+            if r.status_code in (401, 403):
+                raise ProviderExhausted(
+                    f"Google Places {r.status_code}: check GOOGLE_MAPS_API_KEY "
+                    f"and enable Places API (New) in your GCP project")
+            if r.status_code == 429:
+                raise ProviderExhausted("Google Places: rate limit reached")
+            if r.status_code >= 400:
+                detail = ""
+                try:
+                    detail = (r.json().get("error", {}).get("message") or "")[:200]
+                except Exception:
+                    pass
+                if not out:
+                    raise RuntimeError(
+                        f"Google Places {r.status_code}: {detail or 'request failed'}")
+                self.last_error = f"{r.status_code}: {detail}"
+                self.complete = False
+                break
+
+            self.last_cost += self.COST_PER_REQUEST
+            data = r.json()
+            places = data.get("places") or []
+
+            for place in places:
+                display = place.get("displayName") or {}
+                name = display.get("text") or "" if isinstance(display, dict) else ""
+                if not name:
+                    continue
+                site = place.get("websiteUri") or ""
+                domain = normalize_domain(site)
+                place_id = place.get("id") or ""
+                phone = (place.get("nationalPhoneNumber")
+                         or place.get("internationalPhoneNumber") or "")
+                addr = place.get("formattedAddress") or ""
+                types = place.get("types") or []
+                category = types[0].replace("_", " ") if types else ""
+
+                out.append(Business(
+                    name=name,
+                    domain=domain,
+                    website=site,
+                    phone=phone,
+                    address=addr,
+                    location=query.location,
+                    category=category,
+                    rating=place.get("rating"),
+                    review_count=place.get("userRatingCount"),
+                    has_website=bool(site),
+                    external_id=f"gmaps:{place_id}" if place_id else "",
+                    source_url=(place.get("googleMapsUri")
+                                or (f"https://www.google.com/maps/place/?q=place_id:{place_id}"
+                                    if place_id else site)),
+                    provider=self.key,
+                ))
+
+            page_token = data.get("nextPageToken")
+            if not page_token or len(places) < self.PAGE_SIZE:
+                break
+
+        return out
+
+
 PROVIDERS: dict[str, DiscoveryProvider] = {
     p.key: p for p in (
         OpenStreetMap(),
@@ -1469,6 +1623,7 @@ PROVIDERS: dict[str, DiscoveryProvider] = {
         Serper(),
         ScavioMaps(),
         ScavioSearch(),
+        GooglePlaces(),
     )
 }
 
@@ -1738,11 +1893,9 @@ async def run_discovery(
         return report
 
     if report.estimated_cost > max_spend:
-        report.errors.append(
-            f"estimated ${report.estimated_cost:.2f} exceeds the ${max_spend:.2f} "
-            f"cap — raise the cap or run fewer queries")
-        report.stopped = "over budget"
-        return report
+        logger.info(
+            "discover: estimated $%.2f exceeds $%.2f cap — will run queries "
+            "until the cap is reached", report.estimated_cost, max_spend)
 
     await seed_signal_catalog(state)
     confirmed = await state.confirmed_signal_codes()
