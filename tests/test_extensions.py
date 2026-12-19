@@ -129,7 +129,10 @@ async def test_the_heartbeat_runs_tick_steps_each_cycle(registry, monkeypatch, t
     calls, stop = [], asyncio.Event()
     main_mod = _instantly_with_a_draft_and_an_open_conversation(monkeypatch, state, calls, stop, True)
     await asyncio.wait_for(main_mod.heartbeat(stop), timeout=30)
-    assert calls == ["replies", "send"] and seen == [True]
+    # Prospecting and the analyst share the cycle now, so this checks the
+    # order that matters (replies before send) rather than the whole list.
+    assert seen == [True]
+    assert calls.index("replies") < calls.index("send")
 
 
 # ── commands ──

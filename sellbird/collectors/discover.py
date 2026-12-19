@@ -1930,8 +1930,24 @@ async def run_discovery(
                 if await state.get_setting("discovery_paused"):
                     report.stopped = "paused"
                     break
-                if report.actual_cost > max_spend:
+                # The cap binds BEFORE a query runs, not after it has been
+                # paid for. Checking afterwards let a run overshoot by one
+                # whole query (a $2 cap spending $3), which only stayed hidden
+                # while an over-cap estimate refused the run outright.
+                if report.actual_cost >= max_spend:
                     report.stopped = "budget reached"
+                    break
+                try:
+                    next_cost = provider.estimate([query])
+                except Exception:
+                    next_cost = 0.0
+                if next_cost and report.actual_cost + next_cost > max_spend + 1e-9:
+                    report.stopped = "budget reached"
+                    logger.info(
+                        "discover: stopping before %r — it would cost $%.4f and "
+                        "only $%.4f of the $%.2f cap is left",
+                        query.keyword(), next_cost,
+                        max_spend - report.actual_cost, max_spend)
                     break
                 if i and provider.key == "osm":
                     await asyncio.sleep(OpenStreetMap.MIN_INTERVAL)

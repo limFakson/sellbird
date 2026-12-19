@@ -984,3 +984,71 @@ async def test_existing_prospects_get_an_empty_zone_on_upgrade(tmp_path):
     assert (await sm.get_prospect("p1")).timezone == ""
     await sm.set_prospect_timezone("p1", "Europe/Oslo")
     assert (await sm.get_prospect("p1")).timezone == "Europe/Oslo"
+
+
+# ── quiet hours can be turned off entirely ──
+
+
+def _cfg_with_quiet(start: str, end: str, zone: str = "America/New_York"):
+    return SellbirdConfig(**{
+        **BASE,
+        "usage": {"quiet_hours": {"start": start, "end": end, "timezone": zone}},
+    })
+
+
+def test_an_equal_start_and_end_turns_quiet_hours_off():
+    """A setup selling into other time zones has no hour with nothing to do.
+
+    The operator's night is a recipient's morning, so prospecting and writing
+    should keep running; cold email is timed per recipient by send_window, not
+    by quiet hours, so this never means emailing anyone at 3 a.m. their time.
+    """
+    from sellbird.main import in_quiet_hours
+
+    assert in_quiet_hours(_cfg_with_quiet("00:00", "00:00")) is False
+    # Any instant of any day: there is no moment this setup is quiet.
+    assert in_quiet_hours(_cfg_with_quiet("13:30", "13:30")) is False
+
+
+def test_real_quiet_hours_still_work_across_midnight():
+    """Turning them off must not break the ordinary overnight window."""
+    import pytz as _pytz
+    from unittest.mock import patch
+
+    from sellbird.main import in_quiet_hours
+
+    cfg = _cfg_with_quiet("22:00", "07:00")
+    zone = _pytz.timezone("America/New_York")
+
+    def at(hour, minute=0):
+        moment = zone.localize(datetime(2026, 6, 15, hour, minute))
+        with patch("sellbird.main.datetime") as dt:
+            dt.now.return_value = moment
+            return in_quiet_hours(cfg)
+
+    assert at(23) is True      # before midnight
+    assert at(3) is True       # after midnight
+    assert at(6, 59) is True   # last quiet minute
+    assert at(12) is False     # midday is not quiet
+    assert at(21) is False     # just before it starts
+
+
+def test_a_same_day_quiet_window_still_works():
+    """start < end on one day (a siesta, say) is unaffected."""
+    import pytz as _pytz
+    from unittest.mock import patch
+
+    from sellbird.main import in_quiet_hours
+
+    cfg = _cfg_with_quiet("13:00", "15:00")
+    zone = _pytz.timezone("America/New_York")
+
+    def at(hour):
+        moment = zone.localize(datetime(2026, 6, 15, hour))
+        with patch("sellbird.main.datetime") as dt:
+            dt.now.return_value = moment
+            return in_quiet_hours(cfg)
+
+    assert at(14) is True
+    assert at(9) is False
+    assert at(20) is False

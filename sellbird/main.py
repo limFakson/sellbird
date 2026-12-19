@@ -57,6 +57,49 @@ ERROR_BACKOFF_CAP = 900
 # knowing it's dead — found in production after exactly that happened.
 CYCLE_TIMEOUT_SECONDS = 600
 
+# Each agent is bounded on its own, not as a batch. One timeout used to cover
+# the whole gather(), so a slow agent cancelled its siblings AND discarded
+# what they had already returned: a reply read that finished in seconds was
+# thrown away because prospecting was still going ten minutes later, and the
+# send phase then read that missing outcome as "replies couldn't be read" and
+# held every queued email. Per-agent bounds keep a finished agent's result
+# and still stop any one agent hanging the loop.
+AGENT_TIMEOUT_SECONDS = {
+    "handle_replies": 300,
+    "read_replies": 300,
+    "send_campaign": 300,
+    "send_outbox": 300,
+    "write_campaign": 420,
+    "prospect": 540,
+    "profile": 300,
+    "analyze": 120,
+}
+
+
+class AgentTimedOut:
+    """Marker outcome for an agent cut off by its own timeout. Distinct from
+    None (an agent that returned nothing) and from False, so the send phase
+    can tell "this reply reader never finished" from "it finished and failed"
+    — both hold sending, but they are logged differently."""
+
+    def __init__(self, name: str, seconds: float):
+        self.name = name
+        self.seconds = seconds
+
+    def __repr__(self):
+        return f"<AgentTimedOut {self.name} after {self.seconds:.0f}s>"
+
+
+def agent_timeout(name: str) -> float:
+    """How long agent `name` gets before it is cut off.
+
+    CYCLE_TIMEOUT_SECONDS stays the absolute ceiling no single agent may
+    exceed; the table only refines it downward. Lowering the ceiling (tests
+    do, to make an agent hang on demand) therefore still binds every agent.
+    """
+    return min(AGENT_TIMEOUT_SECONDS.get(name, CYCLE_TIMEOUT_SECONDS),
+               CYCLE_TIMEOUT_SECONDS)
+
 # Cap on a single quiet-hours sleep chunk. See the quiet-hours block in
 # heartbeat() for why this exists — a system sleep/wake cycle during one
 # multi-hour asyncio.wait_for left Sellbird silently stalled well past when
@@ -68,13 +111,29 @@ REPLY_READERS = ("handle_replies", "read_replies")
 
 
 def in_quiet_hours(config: SellbirdConfig) -> bool:
-    """Check if we're currently in quiet hours."""
+    """Check if we're currently in quiet hours.
+
+    Setting ``start`` and ``end`` to the same time turns quiet hours OFF:
+    Sellbird then prospects and writes around the clock, still bounded by
+    usage.max_daily_claude_percent. That is for a setup whose prospects are
+    in other time zones, where the operator's night is a recipient's morning
+    and there is no hour at which there is nothing useful to do. Cold email
+    is timed by channels.email.send_window in each recipient's own zone, not
+    by this, so turning quiet hours off never means emailing someone at
+    3 a.m. their time.
+
+    An equal start and end always meant "quiet for one instant", so it was
+    already a de facto off switch; this makes it deliberate and documented
+    rather than something that happens to work.
+    """
     qh = config.usage.quiet_hours
     tz = pytz.timezone(qh.timezone)
     now = datetime.now(tz).time()
     start = time.fromisoformat(qh.start)
     end = time.fromisoformat(qh.end)
 
+    if start == end:
+        return False
     if start <= end:
         return start <= now <= end
     else:
@@ -207,26 +266,31 @@ async def _run_agents(tasks: list) -> dict:
     """Run (name, coroutine) pairs in parallel; return {name: outcome}.
 
     Errors are caught per task so one bad agent never takes down the cycle,
-    and the whole batch is bounded so one HUNG agent (no exception, just
-    never returns) can't either. A task's outcome is what it returned, or
-    the exception it raised; a task cut off by the bound has no outcome.
+    and EACH task is bounded on its own so one HUNG agent (no exception, just
+    never returns) can't either — and can't cost its siblings the results
+    they already produced. A task's outcome is what it returned, the
+    exception it raised, or an AgentTimedOut marker if it ran out of time.
     """
     if not tasks:
         return {}
     if len(tasks) > 1:
         logger.info(f"Running {len(tasks)} agents in parallel: {[t[0] for t in tasks]}")
-    try:
-        results = await asyncio.wait_for(
-            asyncio.gather(*[t[1] for t in tasks], return_exceptions=True),
-            timeout=CYCLE_TIMEOUT_SECONDS,
-        )
-    except asyncio.TimeoutError:
-        logger.error(
-            f"Cycle timed out after {CYCLE_TIMEOUT_SECONDS}s with "
-            f"{[t[0] for t in tasks]} still running — cancelled, "
-            "moving on to the next heartbeat instead of hanging forever."
-        )
-        results = []
+
+    async def bounded(name, coro):
+        limit = agent_timeout(name)
+        try:
+            return await asyncio.wait_for(coro, timeout=limit)
+        except asyncio.TimeoutError:
+            logger.error(
+                f"Agent {name} timed out after {limit:.0f}s and was cancelled. "
+                "The other agents this cycle keep their results, and the next "
+                "heartbeat picks up where this one left off."
+            )
+            return AgentTimedOut(name, limit)
+
+    results = await asyncio.gather(
+        *[bounded(name, coro) for name, coro in tasks], return_exceptions=True
+    )
     outcomes = {}
     for (name, _), result in zip(tasks, results):
         if isinstance(result, asyncio.CancelledError):
@@ -380,18 +444,24 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
                 continue
 
             # 3. Check usage budget (real subscription quota when readable,
-            # else Sellbird's own call counter)
-            if not await brain.is_within_budget(
+            # else Sellbird's own call counter). Running out of Claude budget
+            # stops the stages that THINK — prospecting, writing — but not the
+            # ones that don't. Draining the outbox costs no tokens, and an
+            # email already written and approved should not sit for an hour
+            # because Scout used up the day's quota. Reply reading still runs:
+            # it is free when there is nothing to read, and if a reply does
+            # need the brain it fails, which correctly holds sending to
+            # someone who just wrote back.
+            claude_budget_ok = await brain.is_within_budget(
                 max_calls, max_percent=config.usage.max_daily_claude_percent
-            ):
+            )
+            if not claude_budget_ok:
                 logger.info(
                     f"{brain.provider_label} usage limit reached "
                     f"({config.usage.max_daily_claude_percent}% of quota or "
-                    f"{max_calls} calls). Sleeping 1h, then re-checking."
+                    f"{max_calls} calls). Prospecting and writing pause; "
+                    "queued email still goes out and replies are still read."
                 )
-                if await _interruptible_sleep(3600, stop_event):
-                    break
-                continue
 
             # 4. Decide what to do (in quiet hours: only read replies and send)
             if send_only:
@@ -411,13 +481,31 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
             has_open_convos = (summary.get("open_conversations", 0)
                                + summary.get("auto_reply_handoffs", 0)) > 0
 
-            if action == "prospect":
-                tasks.append(("prospect", scout.run()))
+            # Stages run together, not one per cycle. `action` above is still
+            # the headline for the log and still decides whether a legacy
+            # Instantly campaign deploys, but writing no longer waits for a
+            # whole prospecting pass to finish first. Scout flushes every
+            # prospect to the database the moment it finds one, so the Writer
+            # already has whatever Scout has found so far, and the Sender has
+            # whatever the Writer has drafted. A backlog of 3,000 companies
+            # is no longer something the pipeline waits out: each stage takes
+            # what is ready and the next heartbeat takes the rest.
+            if not send_only:
+                _, writable_now = _new_counts(summary)
+                backlog_notice = unusable_backlog_notice(summary)
+
+                # Writing is what turns a found prospect into an email, so it
+                # gets the Claude budget ahead of finding more prospects.
+                if claude_budget_ok and writable_now > 0:
+                    tasks.append(("write_campaign", writer.run()))
+
+                # Prospecting is the expensive stage and the slow one, so it
+                # is the one that gives way: no Claude budget, or a day of
+                # prospects with no usable email, and it sits this cycle out.
+                if claude_budget_ok and not backlog_notice:
+                    tasks.append(("prospect", scout.run()))
+
                 # Analyst is cheap (no Claude calls) — keep analytics fresh
-                tasks.append(("analyze", analyst.run()))
-            elif action == "write_campaign":
-                tasks.append(("write_campaign", writer.run()))
-            elif action == "idle":
                 tasks.append(("analyze", analyst.run()))
 
             # Sending happens in a second phase, after every agent above has
@@ -453,12 +541,22 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
                           if n in REPLY_READERS and outcomes.get(n) is not True]
                 paused = brain.paused_reason
                 if paused or unread:
-                    reason = paused or "replies couldn't all be read and handled."
+                    # A reader cut off by its own timeout says so, rather than
+                    # reporting the bare "couldn't be read" that used to be the
+                    # only clue when a slow cycle held the mail.
+                    timed_out = [n for n in unread
+                                 if isinstance(outcomes.get(n), AgentTimedOut)]
+                    read_problem = getattr(handler, "last_read_problem", "")
+                    if timed_out and not read_problem:
+                        read_problem = (
+                            f"reading replies ({', '.join(timed_out)}) ran out of "
+                            f"time this cycle.")
+                    reason = paused or read_problem or "replies couldn't all be read and handled."
                     logger.error(
                         f"Not sending this cycle: {reason} Queued emails wait "
                         "until replies can be read again."
                     )
-                    held = send_hold_reason(unread, paused, getattr(handler, "last_read_problem", ""))
+                    held = send_hold_reason(unread, paused, read_problem)
                     if held is not None:
                         await record_send_phase(state, held)
                 else:

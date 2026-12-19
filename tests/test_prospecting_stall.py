@@ -311,7 +311,12 @@ async def test_replies_are_read_before_a_campaign_deploys_with_a_conversation_op
     calls, stop = [], asyncio.Event()
     main_mod = _instantly_with_a_draft_and_an_open_conversation(monkeypatch, state, calls, stop, True)
     await asyncio.wait_for(main_mod.heartbeat(stop), timeout=30)
-    assert calls == ["replies", "send"]
+    # Prospecting and the analyst share the cycle now, so only the order of
+    # these two is the contract: stop-on-reply must have run before a
+    # campaign deploys. Which other stages rode along is not this test's
+    # business.
+    assert "replies" in calls and "send" in calls
+    assert calls.index("replies") < calls.index("send")
 
 
 @pytest.mark.asyncio
@@ -321,4 +326,5 @@ async def test_a_campaign_waits_when_replies_could_not_be_read(state, monkeypatc
     calls, stop = [], asyncio.Event()
     main_mod = _instantly_with_a_draft_and_an_open_conversation(monkeypatch, state, calls, stop, False)
     await asyncio.wait_for(main_mod.heartbeat(stop), timeout=30)
-    assert calls == ["replies"]
+    assert "replies" in calls
+    assert "send" not in calls  # the read failed: nothing deploys this cycle

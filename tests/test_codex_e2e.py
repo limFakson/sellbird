@@ -253,7 +253,10 @@ async def test_writer_drafts_through_codex_and_waits_for_approval(sellbird):
     assert drafts and all(d["to_email"] == "jane@acme.com" for d in drafts)
     assert sellbird.mail.sent == []
     assert await sellbird.state.get_usage_today("codex") >= 1
-    assert sellbird.scout_runs == 0
+    # Prospecting shares the cycle with writing rather than waiting its turn:
+    # the stages are concurrent now, so finding more prospects does not have
+    # to wait for every draft to be written first.
+    assert sellbird.scout_runs == 1
 
 
 # ── the provider can't be used: pause, touch nothing, recover ──

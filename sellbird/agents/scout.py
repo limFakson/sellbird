@@ -28,6 +28,7 @@ Hardening notes:
 import asyncio
 import json
 import logging
+import time
 import random
 import re
 from datetime import datetime, timezone
@@ -70,6 +71,14 @@ MAX_RESULTS_PER_QUERY = 20
 # "Query pattern not allowed for free accounts" (verified 2026-10-26).
 SERPER_MAX_NUM = 10
 MAX_COMPANIES_PER_CYCLE = 10
+
+# How long one prospecting pass may take before it stops of its own accord.
+# Comfortably inside the heartbeat's own bound for the prospect agent, so
+# Scout finishes a company, records that it checked it and reports what it
+# found, instead of being cancelled mid-request. Being cancelled lost the
+# "I already looked at this one" marker, so the next cycle picked the same
+# companies again and the backlog never moved.
+TIME_BUDGET_SECONDS = 420.0
 
 # Reading a company's site: the homepage, then up to five pages its own menu
 # links to (team, meet-the-doctors, about, contact...), never more than six
@@ -157,6 +166,18 @@ class Scout:
         self._own_domains: dict[str, bool] = {}
         self._challenged: set[str] = set()
 
+    def out_of_time(self) -> bool:
+        """Has this prospecting pass used up its time budget?
+
+        Checked between strategies and between companies so Scout stops at a
+        point where everything it found is already saved and every company it
+        looked at is marked as checked. Never true before run() sets the
+        deadline, so a Scout driven directly by a test or a script is
+        unbounded as before.
+        """
+        deadline = getattr(self, "_deadline", None)
+        return deadline is not None and time.monotonic() >= deadline
+
     async def run(self):
         """Main prospecting flow: find leads matching ICP."""
         logger.info("Scout: Starting prospecting cycle...")
@@ -196,7 +217,16 @@ class Scout:
             strategies.append(("profile_search", self._prospect_via_profile_search))
         strategies.append(("company_discovery", self._prospect_via_company_discovery))
 
+        self._deadline = time.monotonic() + TIME_BUDGET_SECONDS
+
         for name, strategy in strategies:
+            if self.out_of_time():
+                logger.info(
+                    f"Scout: time budget spent; '{name}' and any strategy after "
+                    f"it wait for the next heartbeat. {prospects_found} prospect(s) "
+                    "found and saved so far."
+                )
+                break
             try:
                 prospects_found += await strategy()
             except Exception as e:
@@ -630,6 +660,17 @@ class Scout:
         )
         count = 0
         for company in companies:
+            # Reading one company's site is up to ten requests, so the budget
+            # is checked per company as well: stopping here leaves every
+            # company already read marked as checked, so the rotation moves on
+            # next cycle instead of starting this batch over.
+            if self.out_of_time():
+                logger.info(
+                    f"Scout: time budget spent after {count} of {len(companies)} "
+                    "companies; the rest wait for the next heartbeat."
+                )
+                break
+
             domain = (company.get("domain") or "").strip()
             if not domain:
                 continue
@@ -720,6 +761,17 @@ class Scout:
 
         count = 0
         for company in companies:
+            # Reading one company's site is up to ten requests, so the budget
+            # is checked per company as well: stopping here leaves every
+            # company already read marked as checked, so the rotation moves on
+            # next cycle instead of starting this batch over.
+            if self.out_of_time():
+                logger.info(
+                    f"Scout: time budget spent after {count} of {len(companies)} "
+                    "companies; the rest wait for the next heartbeat."
+                )
+                break
+
             domain = (company.get("domain") or "").strip()
             if not domain:
                 continue

@@ -104,6 +104,12 @@ channels:
 usage:
   max_daily_claude_percent: 80
   heartbeat_interval_minutes: 15
+  # When Sellbird pauses its own work. Set start and end to the SAME time to
+  # turn quiet hours off, so prospecting and writing run around the clock
+  # (still capped by max_daily_claude_percent above). That suits a setup whose
+  # prospects are in other time zones, where your night is their morning.
+  # Cold email is timed by channels.email.send_window in each recipient's own
+  # zone, so quiet hours never decide what time a prospect hears from you.
   quiet_hours:
     start: "22:00"
     end: "07:00"

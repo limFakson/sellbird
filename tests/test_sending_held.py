@@ -197,3 +197,75 @@ def test_the_outbox_card_on_today_says_which_mode(client, monkeypatch):
         monkeypatch.setattr(dash, "_require_approval_now", lambda a=approval: a)
         [card] = [i for i in client.get("/api/today").json()["items"] if i["key"] == "outbox"]
         assert words in card["detail"]
+
+
+# ── one slow agent must not erase what the others finished ──
+
+
+@pytest.mark.asyncio
+async def test_a_slow_agent_does_not_discard_a_finished_reply_read(monkeypatch):
+    """The bug this guards against held every queued email for days.
+
+    One timeout used to cover the whole batch of agents. Prospecting can run
+    for ten minutes; reading replies finishes in seconds. When the batch
+    timed out, every result was thrown away — including the reply read that
+    had already succeeded — and the send phase read that missing outcome as
+    "replies couldn't be read" and held the mail. Each agent is bounded on
+    its own now, so a finished agent keeps its result.
+    """
+    from sellbird import main as main_mod
+
+    # The ceiling bounds every agent, so lowering it makes the slow one hang
+    # on demand without the test actually waiting.
+    monkeypatch.setattr(main_mod, "CYCLE_TIMEOUT_SECONDS", 0.2)
+
+    async def reads_replies_quickly():
+        return True
+
+    async def prospects_forever():
+        await asyncio.sleep(30)
+        return 5
+
+    # Prospecting is cut off well before it would finish; the reply read is not.
+    outcomes = await main_mod._run_agents([
+        ("handle_replies", reads_replies_quickly()),
+        ("prospect", prospects_forever()),
+    ])
+
+    assert outcomes["handle_replies"] is True, "the finished read kept its result"
+    assert isinstance(outcomes["prospect"], main_mod.AgentTimedOut)
+    # And so the send phase does not hold sending.
+    unread = [n for n in main_mod.REPLY_READERS
+              if n in outcomes and outcomes[n] is not True]
+    assert unread == []
+    assert main_mod.send_hold_reason(unread, "", "") == ""
+
+
+@pytest.mark.asyncio
+async def test_a_reply_read_that_times_out_still_holds_sending(monkeypatch):
+    """The other half: when the READER is what ran out of time, sending waits,
+    and the recorded reason names the timeout instead of staying vague."""
+    from sellbird import main as main_mod
+
+    monkeypatch.setattr(main_mod, "CYCLE_TIMEOUT_SECONDS", 0.2)
+
+    async def mailbox_hangs():
+        await asyncio.sleep(30)
+        return True
+
+    outcomes = await main_mod._run_agents([("handle_replies", mailbox_hangs())])
+
+    assert isinstance(outcomes["handle_replies"], main_mod.AgentTimedOut)
+    unread = [n for n in main_mod.REPLY_READERS
+              if n in outcomes and outcomes[n] is not True]
+    assert unread == ["handle_replies"]
+    assert main_mod.send_hold_reason(unread, "", "ran out of time") == "ran out of time"
+
+
+def test_every_agent_is_bounded_by_the_cycle_ceiling():
+    """CYCLE_TIMEOUT_SECONDS stays the ceiling no single agent may exceed."""
+    from sellbird import main as main_mod
+
+    for name in main_mod.AGENT_TIMEOUT_SECONDS:
+        assert main_mod.agent_timeout(name) <= main_mod.CYCLE_TIMEOUT_SECONDS
+    assert main_mod.agent_timeout("not_a_real_agent") == main_mod.CYCLE_TIMEOUT_SECONDS

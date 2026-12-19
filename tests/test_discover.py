@@ -168,13 +168,22 @@ async def test_dry_run_estimates_without_calling_anything(state, config, registe
 
 
 @pytest.mark.asyncio
-async def test_budget_cap_refuses_before_spending(state, config, register):
+async def test_an_estimate_over_the_cap_runs_up_to_the_cap(state, config, register):
+    """An estimate above the cap runs; the cap is what bounds the spend.
+
+    Refusing the whole run meant a wide ICP — every industry in every city —
+    could never discover anything, because its estimate dwarfs any sane cap.
+    So the run proceeds and stops at the cap instead. What must hold is that
+    the cap is never exceeded: the loop stops BEFORE a query it cannot
+    afford, rather than after paying for it.
+    """
     fake = register(FakeProvider([[biz(domain="a.com")]] * 10, per_query_cost=1.0))
     q = [D.DiscoveryQuery(term="roofer", location=c) for c in "abcdefghij"]
     report = await D.run_discovery(state, config, "fake", q, max_spend=2.0)
-    assert report.stopped == "over budget"
-    assert fake.calls == 0, "the cap must be checked before the first call, not after"
-    assert report.actual_cost == 0.0
+    assert report.estimated_cost > 2.0, "the estimate really is over the cap"
+    assert report.stopped == "budget reached"
+    assert report.actual_cost <= 2.0, "the cap is never exceeded"
+    assert 0 < fake.calls < 10, "it ran, but not the whole list"
 
 
 @pytest.mark.asyncio
