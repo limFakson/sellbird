@@ -1275,14 +1275,18 @@ class Scout:
         # What the company's own site published: this person's exact address
         # if it's there, and the default to guess with when nothing is.
         evidence = getattr(self, "_site_evidence", {}).get(self._host(domain), {})
+        email_cfg = getattr(getattr(getattr(self, "config", None), "channels", None), "email", None)
+        allow_pub_mx = bool(getattr(email_cfg, "allow_published_without_verifier", False))
         try:
-            result = await find_email(
-                first_name, last_name, domain,
-                verify=True, env=self.env, state=self.state,
-                known_emails=evidence.get("known") or None,
-                default_pattern=evidence.get("default", DEFAULT_PATTERN),
-                other_people=evidence.get("people") or None,
-            )
+            kwargs = {
+                "verify": True, "env": self.env, "state": self.state,
+                "known_emails": evidence.get("known") or None,
+                "default_pattern": evidence.get("default", DEFAULT_PATTERN),
+                "other_people": evidence.get("people") or None,
+            }
+            if allow_pub_mx:
+                kwargs["allow_published_mx_fallback"] = True
+            result = await find_email(first_name, last_name, domain, **kwargs)
         except Exception as e:
             logger.debug(f"find_email failed for {domain}: {e}")
             return "", "invalid"
@@ -1820,8 +1824,15 @@ Respond ONLY with the JSON array."""
         email = await self._find_inbox_address(domain)
         if not email:
             return None
+        email_cfg = getattr(getattr(getattr(self, "config", None), "channels", None), "email", None)
+        allow_pub_mx = bool(getattr(email_cfg, "allow_published_without_verifier", False))
         try:
-            status = await verify_published_address(email, env=self.env)
+            if allow_pub_mx:
+                status = await verify_published_address(
+                    email, env=self.env, allow_mx_fallback=True
+                )
+            else:
+                status = await verify_published_address(email, env=self.env)
         except Exception as e:
             logger.debug(f"Inbox verification failed for {email}: {e}")
             status = "guess"

@@ -254,3 +254,53 @@ async def test_derive_pattern_spends_and_respects_hunter_budget(state, monkeypat
     _, source, _ = await derive_pattern("second-co.com", state=state)
     assert source == "default"
     assert calls == ["first-co.com"]
+
+
+# ── published-address MX fallback (no paid verifier) ──
+
+
+@pytest.mark.asyncio
+async def test_verify_published_address_mx_fallback_grades_risky(monkeypatch):
+    async def good_mx(domain):
+        return "aspmx.l.google.com"
+    monkeypatch.setattr(ef, "get_mx_host", good_mx)
+    monkeypatch.setattr(ef, "_hunter_api_key", lambda: "")
+
+    assert await ef.verify_published_address("info@acme.com", env=Env(), allow_mx_fallback=False) == "guess"
+    assert await ef.verify_published_address("info@acme.com", env=Env(), allow_mx_fallback=True) == "risky"
+    assert await ef.verify_published_address("foo@mailinator.com", env=Env(), allow_mx_fallback=True) == "invalid"
+
+
+@pytest.mark.asyncio
+async def test_verify_published_address_mx_fallback_rejects_no_mx(monkeypatch):
+    async def no_mx(domain):
+        return None
+    monkeypatch.setattr(ef, "get_mx_host", no_mx)
+    monkeypatch.setattr(ef, "_hunter_api_key", lambda: "")
+
+    assert await ef.verify_published_address("info@dead.example", env=Env(), allow_mx_fallback=True) == "invalid"
+
+
+@pytest.mark.asyncio
+async def test_find_email_mx_fallback_only_for_published_own_not_guess(state, monkeypatch):
+    async def good_mx(domain):
+        return "aspmx.l.google.com"
+    monkeypatch.setattr(ef, "get_mx_host", good_mx)
+    monkeypatch.setattr(ef, "_hunter_api_key", lambda: "")
+
+    # Blind pattern guess stays 'guess' even when allow_published_mx_fallback=True
+    guessed = await find_email(
+        "Jane", "Doe", "acme.com", env=Env(), state=state,
+        allow_published_mx_fallback=True,
+    )
+    assert guessed.status == "guess"
+
+    # Published own address on company site upgrades to 'risky' when MX is valid
+    published = await find_email(
+        "Jane", "Doe", "acme.com", env=Env(), state=state,
+        known_emails=[("jane.doe@acme.com", "Jane", "Doe")],
+        allow_published_mx_fallback=True,
+    )
+    assert published.email == "jane.doe@acme.com"
+    assert published.status == "risky"
+    assert not published.verified

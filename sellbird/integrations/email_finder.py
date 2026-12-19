@@ -729,22 +729,48 @@ async def _verify_candidate(email: str, mx_type: str, env) -> tuple[Optional[str
     return None, catch_all_seen
 
 
-async def verify_published_address(email: str, env=None) -> str:
+DISPOSABLE_DOMAINS = frozenset("""
+mailinator.com 10minutemail.com guerrillamail.com guerrillamail.info guerrillamail.biz
+guerrillamail.de guerrillamail.net sharklasers.com grr.la tempmail.com temp-mail.org
+throwawaymail.com trashmail.com trashmail.net yopmail.com mohmal.com maildrop.cc
+getnada.com nada.email tempail.com dispostable.com fakeinbox.com mytrashmail.com
+mytemp.email email-temp.com tempinbox.com spamgourmet.com mailnesia.com
+""".split())
+
+
+def _has_verifier(env) -> bool:
+    if not env:
+        return bool(_hunter_api_key())
+    return bool(
+        getattr(env, "reoon_api_key", "")
+        or getattr(env, "zerobounce_api_key", "")
+        or _hunter_api_key()
+    )
+
+
+async def verify_published_address(
+    email: str, env=None, *, allow_mx_fallback: bool = False
+) -> str:
     """Grade an address the company publishes on its own website.
 
     Graded like any other address: a catch-all verdict stays "risky", so
     ``send_to_risky`` still decides whether it is sent (a published address
     can be stale). A verifier's invalid verdict wins, and an inconclusive
-    check stays an honest guess that is never sent.
+    check stays an honest guess that is never sent — unless
+    ``allow_mx_fallback`` is True and no paid verifier is configured, in
+    which case a non-disposable published address with valid MX is graded
+    "risky".
     """
     email = (email or "").strip().lower()
     domain = email.partition("@")[2]
-    if not domain:
+    if not domain or domain in DISPOSABLE_DOMAINS:
         return "invalid"
     mx_host = await get_mx_host(domain)
     if not mx_host:
         return "invalid"
     status, _ = await _verify_candidate(email, classify_mx(mx_host), env)
+    if status is None and allow_mx_fallback and not _has_verifier(env):
+        return "risky"
     return status or "guess"
 
 
@@ -773,6 +799,7 @@ async def find_email(
     known_emails: Optional[list[tuple[str, str, str]]] = None,
     default_pattern: str = DEFAULT_PATTERN,
     other_people: Optional[list[tuple[str, str]]] = None,
+    allow_published_mx_fallback: bool = False,
 ) -> EmailResult:
     """Find and honestly grade one email for a person at a company.
 
@@ -804,11 +831,13 @@ async def find_email(
     )
     candidate = build_email(pattern, first_name, last_name, domain)
     own = _clean_name_part(first_name), _clean_name_part(last_name)
+    is_published_own = False
     for email, first, last in known_emails or []:
         if (_clean_name_part(first), _clean_name_part(last)) == own \
                 and email.split("@")[-1].lower() == domain:
             candidate = email.strip().lower()
             pattern = infer_pattern_from_email(candidate, first, last) or pattern
+            is_published_own = True
             break
     if _belongs_to_someone_else(candidate, pattern, (first_name, last_name), domain,
                                 other_people, known_emails):
@@ -840,8 +869,16 @@ async def find_email(
             pass
 
     if status is None:
-        # Verification couldn't decide — an honest guess, never "verified".
-        status = "guess"
+        if (
+            is_published_own
+            and allow_published_mx_fallback
+            and not _has_verifier(env)
+            and domain not in DISPOSABLE_DOMAINS
+        ):
+            status = "risky"
+        else:
+            # Verification couldn't decide — an honest guess, never "verified".
+            status = "guess"
 
     logger.info(f"Email for {first_name} {last_name}@{domain}: {candidate} [{status}]")
     return EmailResult(email=candidate, status=status, pattern=pattern, mx_type=mx_type)

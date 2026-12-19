@@ -270,6 +270,11 @@ class EmailChannelConfig(BaseModel):
     # mailboxes. Off by default — catch-alls accept everything, so a bad
     # guess still bounces.
     send_to_risky: bool = False
+    # When True and no paid email verifier key is configured, addresses
+    # actually published on a company's own website (with a valid MX record,
+    # non-disposable) are graded "risky" instead of "guess" so they can be
+    # sent when send_to_risky is also True. Blind pattern guesses stay "guess".
+    allow_published_without_verifier: bool = False
     # Don't write for prospects scored below this (0-100, Scout's fit
     # score). 0, the default, writes for everyone with a deliverable
     # address, as before. Raising it keeps Claude calls (and sends) for the
