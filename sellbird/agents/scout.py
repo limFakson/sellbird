@@ -39,7 +39,9 @@ from bs4 import BeautifulSoup
 
 from sellbird.brain import Brain
 from sellbird.collectors import people as people_mod
-from sellbird.collectors.discover import site_name_from_html
+from sellbird.collectors.discover import (
+    DiscoveryQuery, GooglePlaces, is_junk, site_name_from_html,
+)
 from sellbird.collectors.profile import _reads_like_title, fold_accents, looks_like_challenge
 from sellbird.config import SellbirdConfig, EnvConfig, live_do_not_contact
 from sellbird.gate import do_not_contact_domain_match
@@ -58,6 +60,8 @@ logger = logging.getLogger("sellbird.scout")
 
 # Max queries per cycle to avoid rate limits
 MAX_QUERIES_PER_CYCLE = 3
+# Max Google Maps Places API requests per cycle (1 page = 1 request = up to 20 places)
+MAX_GMAPS_QUERIES_PER_CYCLE = 2
 # Delay between search requests (seconds)
 SEARCH_DELAY = (2, 5)
 
@@ -972,6 +976,10 @@ class Scout:
 
         companies = []
         try:
+            companies.extend(await self._find_companies_via_google_maps())
+        except Exception as e:
+            logger.debug(f"Google Maps discovery failed: {e}")
+        try:
             companies.extend(await self._find_companies_via_search())
         except Exception as e:
             logger.debug(f"Company search failed: {e}")
@@ -1058,6 +1066,84 @@ class Scout:
                 break
 
         return count
+
+    async def _find_companies_via_google_maps(self) -> list[dict]:
+        """Discover candidate companies via Google Maps Places API (New).
+
+        Uses GOOGLE_MAPS_API_KEY when configured; self-skips otherwise.
+        Strictly capped to MAX_GMAPS_QUERIES_PER_CYCLE single-page requests
+        per cycle so a daemon run cannot burn through the monthly quota.
+        """
+        api_key = getattr(self.env, "google_maps_api_key", "") or ""
+        industries = list(getattr(self.config.icp, "industries", None) or [])
+        if not api_key or not industries:
+            return []
+
+        geos = list(getattr(self.config.icp, "geography", None) or [])
+        pairs = [(ind, loc) for ind in industries for loc in (geos or [""])]
+        random.shuffle(pairs)
+        selected = pairs[:MAX_GMAPS_QUERIES_PER_CYCLE]
+
+        provider = GooglePlaces()
+        provider.MAX_PAGES = 1  # 1 request (up to 20 places) per query
+        env_dict = {"google_maps_api_key": api_key}
+
+        companies: list[dict] = []
+        seen_local: set[str] = set()
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+            for industry, location in selected:
+                if self.out_of_time():
+                    break
+                provider.last_cost = 0.0
+                provider.remaining_budget = provider.COST_PER_REQUEST
+                query = DiscoveryQuery(
+                    term=industry,
+                    location=location,
+                    limit=provider.PAGE_SIZE,
+                )
+                try:
+                    results = await provider.fetch(client, env_dict, query)
+                except Exception as e:
+                    logger.warning(f"Scout: Google Maps query '{query.keyword()}' failed: {e}")
+                    break
+
+                for biz in results:
+                    domain = (biz.domain or "").strip().lower()
+                    if not domain or domain in seen_local or domain in self._seen_domains:
+                        continue
+                    if is_junk(domain, biz.name):
+                        continue
+                    if self._do_not_contact_entry(domain):
+                        continue
+                    try:
+                        if await self.state.company_exists(domain):
+                            continue
+                    except Exception:
+                        pass
+                    seen_local.add(domain)
+                    self._seen_domains.add(domain)
+                    desc_parts = []
+                    if biz.category:
+                        desc_parts.append(biz.category)
+                    if biz.rating is not None and biz.review_count:
+                        desc_parts.append(f"{biz.rating}★ ({biz.review_count} reviews)")
+                    if biz.address:
+                        desc_parts.append(biz.address)
+                    companies.append({
+                        "name": biz.name or self._domain_to_name(domain),
+                        "domain": domain,
+                        "website": biz.website or f"https://{domain}",
+                        "industry": industry,
+                        "source": "google_maps",
+                        "source_url": biz.source_url or biz.website or "",
+                        "description": " | ".join(desc_parts),
+                    })
+                    if len(companies) >= MAX_COMPANIES_PER_CYCLE:
+                        return companies
+
+        if companies:
+            logger.info(f"Scout: Google Maps found {len(companies)} new company candidate(s).")
+        return companies
 
     async def _find_companies_via_search(self) -> list[dict]:
         """Find ICP-matching companies via web search."""
