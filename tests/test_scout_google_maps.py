@@ -88,6 +88,13 @@ async def test_google_maps_discovers_and_filters_companies(tmp_path, monkeypatch
                 website="https://existing.io",
                 provider="google_places",
             ),
+            Business(
+                name="WeWork Hub",
+                domain="weworkhub.test",
+                website="https://weworkhub.test",
+                category="coworking space",
+                provider="google_places",
+            ),
         ]
 
     monkeypatch.setattr(GooglePlaces, "fetch", fake_fetch)
@@ -99,3 +106,47 @@ async def test_google_maps_discovers_and_filters_companies(tmp_path, monkeypatch
     assert found[0]["domain"] == "acmesaas.io"
     assert found[0]["source"] == "google_maps"
     assert "4.8★ (42 reviews)" in found[0]["description"]
+
+
+@pytest.mark.asyncio
+async def test_google_places_skips_closed_businesses():
+    from sellbird.collectors.discover import DiscoveryQuery
+
+    class FakeResp:
+        status_code = 200
+        def json(self):
+            return {
+                "places": [
+                    {
+                        "id": "p1",
+                        "displayName": {"text": "Open SaaS"},
+                        "websiteUri": "https://opensaas.io",
+                        "businessStatus": "OPERATIONAL",
+                        "types": ["software_company"],
+                    },
+                    {
+                        "id": "p2",
+                        "displayName": {"text": "Dead SaaS"},
+                        "websiteUri": "https://deadsaas.io",
+                        "businessStatus": "CLOSED_PERMANENTLY",
+                        "types": ["software_company"],
+                    },
+                    {
+                        "id": "p3",
+                        "displayName": {"text": "Paused SaaS"},
+                        "websiteUri": "https://pausedsaas.io",
+                        "businessStatus": "CLOSED_TEMPORARILY",
+                        "types": ["software_company"],
+                    },
+                ]
+            }
+
+    class FakeClient:
+        async def post(self, *args, **kwargs):
+            return FakeResp()
+
+    provider = GooglePlaces()
+    provider.MAX_PAGES = 1
+    provider.remaining_budget = 1.0
+    out = await provider.fetch(FakeClient(), {"google_maps_api_key": "k"}, DiscoveryQuery(term="B2B SaaS", location="London, UK"))
+    assert [b.domain for b in out] == ["opensaas.io"]

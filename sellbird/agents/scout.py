@@ -62,6 +62,13 @@ logger = logging.getLogger("sellbird.scout")
 MAX_QUERIES_PER_CYCLE = 3
 # Max Google Maps Places API requests per cycle (1 page = 1 request = up to 20 places)
 MAX_GMAPS_QUERIES_PER_CYCLE = 2
+# Physical venues Google Maps occasionally returns for software/B2B queries
+_GMAPS_EXCLUDED_CATEGORIES = frozenset({
+    "shopping mall", "coworking space", "electronics store", "computer store",
+    "cell phone store", "department store", "supermarket", "restaurant",
+    "cafe", "bar", "lodging", "hotel", "school", "university", "parking",
+    "atm", "gas station", "gym", "hospital", "pharmacy", "church", "mosque",
+})
 # Delay between search requests (seconds)
 SEARCH_DELAY = (2, 5)
 
@@ -1110,6 +1117,8 @@ class Scout:
                 for biz in results:
                     domain = (biz.domain or "").strip().lower()
                     if not domain or domain in seen_local or domain in self._seen_domains:
+                        continue
+                    if (biz.category or "").strip().lower() in _GMAPS_EXCLUDED_CATEGORIES:
                         continue
                     if is_junk(domain, biz.name):
                         continue

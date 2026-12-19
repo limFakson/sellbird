@@ -1575,6 +1575,9 @@ class GooglePlaces(DiscoveryProvider):
             places = data.get("places") or []
 
             for place in places:
+                biz_status = (place.get("businessStatus") or "").upper()
+                if biz_status in ("CLOSED_PERMANENTLY", "CLOSED_TEMPORARILY"):
+                    continue
                 display = place.get("displayName") or {}
                 name = display.get("text") or "" if isinstance(display, dict) else ""
                 if not name:
