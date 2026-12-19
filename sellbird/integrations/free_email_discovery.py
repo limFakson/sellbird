@@ -68,6 +68,12 @@ _IGNORED_LOCALS = frozenset({
     "firstname.lastname", "first.last", "john.doe", "jane.doe",
 })
 
+_PUBLIC_MAIL_PROVIDERS = frozenset({
+    "gmail.com", "googlemail.com", "yahoo.com", "yahoo.co.uk",
+    "outlook.com", "hotmail.com", "live.com", "icloud.com", "me.com",
+    "proton.me", "protonmail.com", "aol.com", "zoho.com", "gmx.com",
+})
+
 _USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -95,6 +101,43 @@ def _matches_domain(email: str, domain: str) -> bool:
         return False
     host = host.removeprefix("www.")
     return host == domain or host.endswith("." + domain)
+
+
+def _matches_person_email(
+    email: str,
+    domain: str,
+    first_name: str = "",
+    last_name: str = "",
+    company_name: str = "",
+) -> bool:
+    """True when ``email`` belongs to ``domain`` OR is a major commercial
+    mailbox (gmail/yahoo/outlook/icloud/proton/etc.) whose local part clearly
+    matches the person's name or company/domain stem."""
+    if _matches_domain(email, domain):
+        return True
+    email = (email or "").strip().lower()
+    if "@" not in email:
+        return False
+    local, _, host = email.partition("@")
+    host = host.removeprefix("www.")
+    if host not in _PUBLIC_MAIL_PROVIDERS:
+        return False
+    if not local or local in _IGNORED_LOCALS or "noreply" in local:
+        return False
+    local_alnum = re.sub(r"[^a-z0-9]", "", local)
+    if len(local_alnum) < 3:
+        return False
+
+    tokens = []
+    for raw in (first_name, last_name, domain.split(".")[0]):
+        tok = re.sub(r"[^a-z0-9]", "", (raw or "").lower())
+        if len(tok) >= 3:
+            tokens.append(tok)
+    for word in re.findall(r"[a-z0-9]{4,}", (company_name or "").lower()):
+        if word not in ("inc", "llc", "ltd", "corp", "company", "software", "labs", "tech", "group"):
+            tokens.append(word)
+
+    return any(tok in local_alnum for tok in tokens)
 
 
 def extract_github_orgs(pages: list[tuple[str, str]] | None) -> list[str]:
@@ -325,15 +368,25 @@ async def discover_person_web_and_social(
         client = httpx.AsyncClient(timeout=HTTP_TIMEOUT, follow_redirects=True)
 
     emails: list[str] = []
+    personal_emails: list[str] = []
     linkedin_url = ""
     social_urls: list[str] = []
+    org_hint = (company_name or domain.split(".")[0]).strip()
+
+    def _collect_emails(html_blob: str):
+        for m in _EMAIL_RE.finditer(html_blob):
+            addr = m.group(1).strip().lower()
+            if _matches_domain(addr, domain):
+                if addr not in emails:
+                    emails.append(addr)
+            elif _matches_person_email(addr, domain, first_name, last_name, company_name):
+                if addr not in personal_emails:
+                    personal_emails.append(addr)
+
     try:
         # Pass 1: direct person + @domain web search
         html1 = await _ddg_search_html(f'"{full_name}" "@{domain}"', client)
-        for m in _EMAIL_RE.finditer(html1):
-            addr = m.group(1).strip().lower()
-            if _matches_domain(addr, domain) and addr not in emails:
-                emails.append(addr)
+        _collect_emails(html1)
         li1, soc1 = _extract_social_urls(html1)
         if li1:
             linkedin_url = li1
@@ -342,17 +395,14 @@ async def discover_person_web_and_social(
                 social_urls.append(u)
 
         # Pass 2: social profile snippets (LinkedIn / Instagram / Facebook)
-        if not emails:
-            org_hint = (company_name or domain.split(".")[0]).strip()
+        # Accepts both @domain and matched commercial emails (gmail/yahoo/outlook/etc.)
+        if not emails and not personal_emails:
             social_q = (
                 f'"{full_name}" "{org_hint}" '
                 f'(site:linkedin.com/in OR site:instagram.com OR site:facebook.com)'
             )
             html2 = await _ddg_search_html(social_q, client)
-            for m in _EMAIL_RE.finditer(html2):
-                addr = m.group(1).strip().lower()
-                if _matches_domain(addr, domain) and addr not in emails:
-                    emails.append(addr)
+            _collect_emails(html2)
             li2, soc2 = _extract_social_urls(html2)
             if li2 and not linkedin_url:
                 linkedin_url = li2
@@ -365,6 +415,7 @@ async def discover_person_web_and_social(
 
     return {
         "emails": emails,
+        "personal_emails": personal_emails,
         "linkedin_url": linkedin_url,
         "social_urls": social_urls[:5],
     }
@@ -414,10 +465,11 @@ async def discover_public_emails(
                 for addr in res["emails"]:
                     if addr not in found:
                         found.append(addr)
-                if res["linkedin_url"] or res["social_urls"]:
+                if res["linkedin_url"] or res["social_urls"] or res["personal_emails"]:
                     person_social[(fn.lower(), ln.lower())] = {
                         "linkedin_url": res["linkedin_url"],
                         "social_urls": res["social_urls"],
+                        "personal_email": res["personal_emails"][0] if res["personal_emails"] else "",
                     }
 
     return found, person_social

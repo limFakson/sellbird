@@ -140,3 +140,74 @@ async def test_scout_drops_unverified_guesses_and_uses_inbox_fallback(tmp_path, 
     assert len(contacts) == 1
     assert contacts[0].email == "hello@acme.io"
     assert contacts[0].email_status == "risky"
+
+
+@pytest.mark.asyncio
+async def test_discover_person_accepts_matched_commercial_email_and_rejects_unrelated():
+    class FakeResp:
+        def __init__(self, text):
+            self.status_code = 200
+            self.text = text
+
+    class FakeClient:
+        def __init__(self):
+            self.calls = 0
+        async def get(self, url, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                return FakeResp("<html>No corporate email</html>")
+            return FakeResp(
+                '<span>Unrelated noise: bobsmith@gmail.com</span>'
+                '<span>Instagram bio: Contact Jane Doe at janedoe.dev@gmail.com</span>'
+            )
+
+    res = await fed.discover_person_web_and_social(
+        "Jane", "Doe", "acme.io", company_name="Acme", client=FakeClient()
+    )
+    assert res["emails"] == []
+    assert res["personal_emails"] == ["janedoe.dev@gmail.com"]
+
+
+@pytest.mark.asyncio
+async def test_scout_uses_discovered_commercial_email_when_domain_email_is_guess(tmp_path, monkeypatch):
+    cfg = SimpleNamespace(
+        icp=SimpleNamespace(titles=["Founder", "CTO"]),
+        channels=SimpleNamespace(
+            email=SimpleNamespace(allow_published_without_verifier=True)
+        ),
+    )
+    state = StateManager(str(tmp_path / "test.db"))
+    await state.init_db()
+
+    s = Scout.__new__(Scout)
+    s.config = cfg
+    s.env = EnvConfig()
+    s.state = state
+    s._seen_prospect_keys = set()
+
+    async def fake_team(domain):
+        return [{
+            "first_name": "Jane",
+            "last_name": "Doe",
+            "title": "Founder",
+            "owner": True,
+            "rank": 5,
+            "discovered_email": "janedoe.dev@gmail.com",
+            "linkedin_url": "https://www.linkedin.com/in/janedoe",
+        }]
+
+    async def fake_resolve(fn, ln, domain):
+        return "jane.doe@acme.io", "guess"
+
+    async def fake_verify_pub(email, env=None, allow_mx_fallback=False):
+        return "risky" if (email == "janedoe.dev@gmail.com" and allow_mx_fallback) else "guess"
+
+    monkeypatch.setattr(s, "_scrape_team_page", fake_team)
+    monkeypatch.setattr(s, "_resolve_email", fake_resolve)
+    monkeypatch.setattr(scout_mod, "verify_published_address", fake_verify_pub)
+
+    contacts = await s._contacts_from_company("c1", "acme.io", "Acme", "B2B SaaS")
+    assert len(contacts) == 1
+    assert contacts[0].email == "janedoe.dev@gmail.com"
+    assert contacts[0].email_status == "risky"
+    assert contacts[0].linkedin_url == "https://www.linkedin.com/in/janedoe"

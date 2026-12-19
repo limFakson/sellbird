@@ -1724,6 +1724,8 @@ Respond ONLY with the JSON array."""
                         )
                         if soc and soc.get("linkedin_url") and not m.get("linkedin_url"):
                             m["linkedin_url"] = soc["linkedin_url"]
+                        if soc and soc.get("personal_email") and not m.get("discovered_email"):
+                            m["discovered_email"] = soc["personal_email"]
                     if pub:
                         logger.info(
                             f"Scout: Free public discovery found {len(pub)} "
@@ -1868,6 +1870,24 @@ Respond ONLY with the JSON array."""
             email, email_status = await self._resolve_email(
                 first_name, last_name, domain
             )
+            # If no @domain address was confirmed, fall back to a matched
+            # commercial email (gmail/yahoo/outlook/etc.) found in public
+            # web/social snippets for this person.
+            if email_status == "guess" and member.get("discovered_email"):
+                alt = member["discovered_email"].strip().lower()
+                allow_pub_mx = bool(getattr(email_cfg, "allow_published_without_verifier", False))
+                try:
+                    alt_status = (
+                        await verify_published_address(alt, env=self.env, allow_mx_fallback=True)
+                        if allow_pub_mx
+                        else await verify_published_address(alt, env=self.env)
+                    )
+                except Exception as e:
+                    logger.debug(f"Personal email verification failed for {alt}: {e}")
+                    alt_status = "guess"
+                if alt_status in ("verified", "risky"):
+                    email, email_status = alt, alt_status
+
             if skip_unverified_guesses and email_status == "guess":
                 dropped_unverified = True
                 logger.debug(
