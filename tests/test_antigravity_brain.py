@@ -90,12 +90,35 @@ async def test_antigravity_brain_think_and_json(state, monkeypatch):
     assert captured["cmd"][0] == "/usr/local/bin/agy"
     assert "--print" in captured["cmd"]
     assert "--sandbox" in captured["cmd"]
-    assert b"classify this reply" in captured["proc"].stdin_data
-    assert "classify this reply" not in " ".join(captured["cmd"])
+    print_idx = captured["cmd"].index("--print")
+    assert "classify this reply" in captured["cmd"][print_idx + 1]
     assert await state.get_usage_today("antigravity") == 1
     assert await state.get_usage_today("claude") == 0
     rows = await state.usage_by_provider(days=1)
     assert [r["provider"] for r in rows] == ["antigravity"]
+
+
+@pytest.mark.asyncio
+async def test_antigravity_unwraps_json_envelope_array(state, monkeypatch):
+    monkeypatch.setattr(
+        agy_rt,
+        "check_cli",
+        lambda env=None: ("/usr/local/bin/agy", frozenset({"--output-format", "--sandbox"})),
+    )
+    envelope = (
+        b'{"conversation_id":"c-1","status":"SUCCESS",'
+        b'"response":"[{\\"subject\\":\\"hi\\",\\"body\\":\\"hello\\",\\"delay_days\\":0}]\\n",'
+        b'"duration_seconds":2.5,"num_turns":1,'
+        b'"usage":{"input_tokens":100,"output_tokens":20,"cache_read_tokens":50}}'
+    )
+
+    async def fake_exec(*cmd, **kwargs):
+        return _FakeProcess(envelope)
+
+    monkeypatch.setattr(brain_mod.asyncio, "create_subprocess_exec", fake_exec)
+    brain = Brain(state, BrainConfig(provider="antigravity"))
+    result = await brain.think_json("write sequence", agent="writer", task="generate_sequence")
+    assert result == [{"subject": "hi", "body": "hello", "delay_days": 0}]
 
 
 @pytest.mark.asyncio

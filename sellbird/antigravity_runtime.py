@@ -150,11 +150,16 @@ def build_command(
     executable: str,
     model: str = "",
     *,
+    prompt: str = "",
     timeout: float = 300.0,
     optional_flags: frozenset[str] = frozenset(),
 ) -> list[str]:
-    """Build argv for one headless ``agy --print`` call. Prompt goes on stdin."""
-    cmd = [executable, "--print", STDIN_INSTRUCTION]
+    """Build argv for one headless ``agy --print`` call.
+
+    ``agy --print`` takes the prompt as its argument value (it does not read
+    instructions from stdin when a string is passed to ``--print``).
+    """
+    cmd = [executable, "--print", prompt or STDIN_INSTRUCTION]
     if "--sandbox" in optional_flags:
         cmd.append("--sandbox")
     if "--print-timeout" in optional_flags and timeout > 0:

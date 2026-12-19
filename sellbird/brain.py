@@ -566,7 +566,7 @@ class Brain:
             await self._mark_available()
 
         cmd = antigravity_runtime.build_command(
-            executable, self.model, timeout=timeout, optional_flags=opt_flags,
+            executable, self.model, prompt=prompt, timeout=timeout, optional_flags=opt_flags,
         )
         logger.debug(f"Brain call via Antigravity (label={session_id}): {prompt[:100]}...")
 
@@ -588,13 +588,13 @@ class Brain:
                         *cmd,
                         cwd=cwd,
                         env=antigravity_runtime.runtime_env(cwd),
-                        stdin=asyncio.subprocess.PIPE,
+                        stdin=asyncio.subprocess.DEVNULL,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
                     )
                     try:
                         stdout, stderr = await asyncio.wait_for(
-                            process.communicate(prompt.encode("utf-8")),
+                            process.communicate(),
                             timeout=timeout,
                         )
                     except asyncio.TimeoutError:
@@ -687,19 +687,35 @@ class Brain:
             agent = label[len("sellbird-"):].split("-")[0]
         usage = payload.get("usage") if isinstance(payload, dict) else None
         usage = usage if isinstance(usage, dict) else {}
+        dur_ms = duration_ms
+        if isinstance(payload, dict):
+            if payload.get("duration_ms"):
+                dur_ms = int(payload["duration_ms"])
+            elif payload.get("duration_seconds"):
+                dur_ms = int(float(payload["duration_seconds"]) * 1000)
+        is_err = False
+        if isinstance(payload, dict):
+            is_err = bool(payload.get("is_error")) or (
+                bool(payload.get("status")) and str(payload.get("status")).upper() != "SUCCESS"
+            )
         await self.state.record_usage_event(
             agent=agent,
             task=task or label,
-            session_id=str(payload.get("session_id") or "") if isinstance(payload, dict) else "",
+            session_id=str(
+                (payload.get("conversation_id") or payload.get("session_id") or "")
+                if isinstance(payload, dict) else ""
+            ),
             model=self.model or "antigravity",
             input_tokens=int(usage.get("input_tokens") or 0),
             output_tokens=int(usage.get("output_tokens") or 0),
-            cache_read_tokens=int(usage.get("cache_read_input_tokens") or 0),
+            cache_read_tokens=int(
+                usage.get("cache_read_tokens") or usage.get("cache_read_input_tokens") or 0
+            ),
             cache_creation_tokens=int(usage.get("cache_creation_input_tokens") or 0),
             cost_usd=0.0,
-            duration_ms=int((payload.get("duration_ms") if isinstance(payload, dict) else 0) or duration_ms),
-            num_turns=1,
-            is_error=bool(payload.get("is_error")) if isinstance(payload, dict) else False,
+            duration_ms=dur_ms,
+            num_turns=int((payload.get("num_turns") if isinstance(payload, dict) else 1) or 1),
+            is_error=is_err,
             source="agy_print",
             provider="antigravity",
         )
@@ -725,18 +741,23 @@ class Brain:
     def _parse_result_payload(raw: str) -> tuple[str, dict | None]:
         """Split CLI JSON output into (response_text, result_payload).
 
-        With ``--output-format json`` stdout is one JSON object whose
-        ``result`` field is the model's text. If parsing fails (older CLI,
-        truncated output), fall back to treating stdout as plain text so a
-        formatting change can never break Sellbird's pipeline.
+        Handles both Claude's ``--output-format json`` envelope
+        (``{"type": "result", "result": "..."}``) and Antigravity's
+        ``agy --print --output-format json`` envelope
+        (``{"conversation_id": "...", "status": "SUCCESS", "response": "..."}``).
+        If parsing fails, falls back to treating stdout as plain text.
         """
         try:
             payload = json.loads(raw)
         except json.JSONDecodeError:
             return raw, None
-        if not isinstance(payload, dict) or payload.get("type") != "result":
+        if not isinstance(payload, dict):
             return raw, None
-        return str(payload.get("result") or ""), payload
+        if payload.get("type") == "result":
+            return str(payload.get("result") or ""), payload
+        if "response" in payload and ("conversation_id" in payload or "status" in payload):
+            return str(payload.get("response") or "").strip(), payload
+        return raw, None
 
     async def _record_usage(
         self, payload: dict | None, agent: str, task: str, label: str
@@ -827,15 +848,26 @@ class Brain:
             return json.loads(cleaned)
         except json.JSONDecodeError:
             pass
-        # Fall back: model wrapped the JSON in explanation text
-        for open_ch, close_ch in (("{", "}"), ("[", "]")):
+        # Check for fenced JSON block inside surrounding prose
+        fenced = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text)
+        if fenced:
+            try:
+                return json.loads(fenced.group(1).strip())
+            except json.JSONDecodeError:
+                pass
+        # Fall back: try whichever outer delimiter ('[' or '{') appears first
+        candidates = []
+        for open_ch, close_ch in (("[", "]"), ("{", "}")):
             start = cleaned.find(open_ch)
             end = cleaned.rfind(close_ch)
             if start != -1 and end > start:
-                try:
-                    return json.loads(cleaned[start : end + 1])
-                except json.JSONDecodeError:
-                    continue
+                candidates.append((start, end))
+        candidates.sort(key=lambda pair: pair[0])
+        for start, end in candidates:
+            try:
+                return json.loads(cleaned[start : end + 1])
+            except json.JSONDecodeError:
+                continue
         return None
 
     async def check_usage(self) -> float:
