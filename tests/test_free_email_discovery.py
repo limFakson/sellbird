@@ -1,0 +1,142 @@
+"""Tests for free public email discovery (GitHub + web + social snippets) and guess filtering."""
+
+from types import SimpleNamespace
+import pytest
+
+from sellbird.agents import scout as scout_mod
+from sellbird.agents.scout import Scout
+from sellbird.config import EnvConfig
+from sellbird.integrations import free_email_discovery as fed
+from sellbird.state import StateManager
+
+
+def test_extract_github_orgs_filters_reserved():
+    pages = [
+        ("https://acme.io", '<a href="https://github.com/features">Features</a>'
+         '<a href="https://github.com/acme-hq/app">GitHub</a>'),
+    ]
+    assert fed.extract_github_orgs(pages) == ["acme-hq"]
+
+
+@pytest.mark.asyncio
+async def test_discover_github_emails_from_linked_org_events():
+    class FakeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+            self.content = b"1"
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        async def get(self, url, **kwargs):
+            if url.endswith("/orgs/acme-hq"):
+                return FakeResp(200, {"blog": "https://acme.io", "email": None})
+            if url.endswith("/orgs/acme-hq/events"):
+                return FakeResp(200, [
+                    {
+                        "type": "PushEvent",
+                        "payload": {
+                            "commits": [
+                                {"author": {"email": "123+jane@users.noreply.github.com"}},
+                                {"author": {"email": "jane@acme.io"}},
+                                {"author": {"email": "other@gmail.com"}},
+                            ]
+                        },
+                    }
+                ])
+            return FakeResp(404, {})
+
+    pages = [("https://acme.io", '<a href="https://github.com/acme-hq">GH</a>')]
+    emails = await fed.discover_github_emails("acme.io", pages=pages, client=FakeClient())
+    assert emails == ["jane@acme.io"]
+
+
+@pytest.mark.asyncio
+async def test_discover_github_emails_rejects_unverified_stem_org():
+    class FakeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+            self.content = b"1"
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        async def get(self, url, **kwargs):
+            # Unrelated org whose blog does NOT match acme.io
+            return FakeResp(200, {"blog": "https://totally-different.org", "email": "hi@totally-different.org"})
+
+    emails = await fed.discover_github_emails("acme.io", pages=[], client=FakeClient())
+    assert emails == []
+
+
+@pytest.mark.asyncio
+async def test_discover_person_web_and_social_extracts_email_and_linkedin():
+    queries = []
+
+    class FakeResp:
+        def __init__(self, text):
+            self.status_code = 200
+            self.text = text
+
+    class FakeClient:
+        async def get(self, url, **kwargs):
+            queries.append(url)
+            if len(queries) == 1:
+                # Pass 1: no email yet
+                return FakeResp("<html><body>No email here</body></html>")
+            # Pass 2: social snippet has email + DDG-wrapped LinkedIn & Instagram URLs
+            return FakeResp(
+                '<a href="/l/?uddg=https%3A%2F%2Fwww.linkedin.com%2Fin%2Fjane-doe-cto">Jane Doe</a>'
+                '<a href="/l/?uddg=https%3A%2F%2Fwww.instagram.com%2Fjanedoe_builds">IG</a>'
+                '<span>Reach me at jane@acme.io for product demos</span>'
+            )
+
+    res = await fed.discover_person_web_and_social(
+        "Jane", "Doe", "acme.io", company_name="Acme", client=FakeClient()
+    )
+    assert len(queries) == 2
+    assert res["emails"] == ["jane@acme.io"]
+    assert res["linkedin_url"] == "https://www.linkedin.com/in/jane-doe-cto"
+    assert "https://www.instagram.com/janedoe_builds" in res["social_urls"]
+
+
+@pytest.mark.asyncio
+async def test_scout_drops_unverified_guesses_and_uses_inbox_fallback(tmp_path, monkeypatch):
+    cfg = SimpleNamespace(
+        icp=SimpleNamespace(titles=["Founder", "CTO"]),
+        channels=SimpleNamespace(
+            email=SimpleNamespace(allow_published_without_verifier=True)
+        ),
+    )
+    state = StateManager(str(tmp_path / "test.db"))
+    await state.init_db()
+
+    s = Scout.__new__(Scout)
+    s.config = cfg
+    s.env = EnvConfig()  # no verifier keys
+    s.state = state
+    s._seen_prospect_keys = set()
+
+    async def fake_team(domain):
+        return [{"first_name": "Adam", "last_name": "John", "title": "CTO", "owner": False, "rank": 2}]
+
+    async def fake_resolve(fn, ln, domain):
+        return "adam.john@acme.io", "guess"
+
+    async def fake_find_inbox(domain):
+        return "hello@acme.io"
+
+    async def fake_verify_pub(email, env=None, allow_mx_fallback=False):
+        return "risky" if allow_mx_fallback else "guess"
+
+    monkeypatch.setattr(s, "_scrape_team_page", fake_team)
+    monkeypatch.setattr(s, "_resolve_email", fake_resolve)
+    monkeypatch.setattr(s, "_find_inbox_address", fake_find_inbox)
+    monkeypatch.setattr(scout_mod, "verify_published_address", fake_verify_pub)
+
+    contacts = await s._contacts_from_company("c1", "acme.io", "Acme", "B2B SaaS")
+    assert len(contacts) == 1
+    assert contacts[0].email == "hello@acme.io"
+    assert contacts[0].email_status == "risky"

@@ -46,9 +46,10 @@ from sellbird.collectors.profile import _reads_like_title, fold_accents, looks_l
 from sellbird.config import SellbirdConfig, EnvConfig, live_do_not_contact
 from sellbird.gate import do_not_contact_domain_match
 from sellbird.integrations.email_finder import (
-    DEFAULT_PATTERN, SMALL_BUSINESS_PATTERN, find_email, site_email_evidence,
-    verify_published_address,
+    DEFAULT_PATTERN, SMALL_BUSINESS_PATTERN, _has_verifier, find_email,
+    site_email_evidence, verify_published_address,
 )
+from sellbird.integrations.free_email_discovery import discover_public_emails
 from sellbird.integrations.linkedin import LinkedInAutomation
 from sellbird.models.company import Company
 from sellbird.models.prospect import COMPANY_INBOX_SOURCE, Prospect
@@ -1698,6 +1699,39 @@ Respond ONLY with the JSON array."""
             for addr in people_mod.emails_on_page(html):
                 if addr not in addresses:
                     addresses.append(addr)
+
+        # When running without a paid verifier and the site named people
+        # without publishing their addresses, check free public evidence
+        # (company GitHub org commits + public web mentions) before falling
+        # back to pattern guesses.
+        email_cfg = getattr(getattr(getattr(self, "config", None), "channels", None), "email", None)
+        allow_pub_mx = bool(getattr(email_cfg, "allow_published_without_verifier", False))
+        if found and allow_pub_mx and not _has_verifier(getattr(self, "env", None)):
+            key = self._host(domain)
+            named_pairs = [(p["first_name"], p["last_name"]) for p in found]
+            already_known, _, _ = site_email_evidence(addresses, named_pairs, key)
+            if not already_known:
+                try:
+                    pub, person_social = await discover_public_emails(
+                        domain, pages=site["pages"], people=found, company_name=site_name,
+                    )
+                    for addr in pub:
+                        if addr not in addresses:
+                            addresses.append(addr)
+                    for m in found:
+                        soc = person_social.get(
+                            ((m.get("first_name") or "").lower(), (m.get("last_name") or "").lower())
+                        )
+                        if soc and soc.get("linkedin_url") and not m.get("linkedin_url"):
+                            m["linkedin_url"] = soc["linkedin_url"]
+                    if pub:
+                        logger.info(
+                            f"Scout: Free public discovery found {len(pub)} "
+                            f"address(es) for {key}"
+                        )
+                except Exception as e:
+                    logger.debug(f"Free public email discovery failed for {domain}: {e}")
+
         site["addresses"] = addresses
         await self._learn_email_evidence(domain, addresses, found)
         return found
@@ -1808,6 +1842,12 @@ Respond ONLY with the JSON array."""
 
         contacts: list[Prospect] = []
         named_on_site = False
+        dropped_unverified = False
+        email_cfg = getattr(getattr(getattr(self, "config", None), "channels", None), "email", None)
+        skip_unverified_guesses = (
+            bool(getattr(email_cfg, "allow_published_without_verifier", False))
+            and not _has_verifier(getattr(self, "env", None))
+        )
         considered = 0
         ranked = sorted(team_members, key=lambda m: -(m.get("rank") or 0))
         for member in ranked:
@@ -1828,6 +1868,13 @@ Respond ONLY with the JSON array."""
             email, email_status = await self._resolve_email(
                 first_name, last_name, domain
             )
+            if skip_unverified_guesses and email_status == "guess":
+                dropped_unverified = True
+                logger.debug(
+                    f"Scout: Skipping unverified guess {email} for {first_name} "
+                    f"{last_name} at {domain} (no published evidence)"
+                )
+                continue
 
             prospect = Prospect(
                 first_name=first_name,
@@ -1835,6 +1882,7 @@ Respond ONLY with the JSON array."""
                 email=email,
                 email_status=email_status,
                 email_verified=(email_status == "verified"),
+                linkedin_url=member.get("linkedin_url", ""),
                 company=company_name,
                 company_id=company_id,
                 title=title or ("Owner" if owner else ""),
@@ -1861,7 +1909,7 @@ Respond ONLY with the JSON array."""
         # already a prospect (a revisit), or anyone already on file from
         # another source, means the company is covered.
         reachable = any(c.email_status in ("verified", "risky") for c in contacts)
-        if not reachable and (contacts or not named_on_site) \
+        if not reachable and (contacts or dropped_unverified or not named_on_site) \
                 and await self._company_uncontacted(company_id):
             inbox = await self._company_inbox_prospect(
                 company_id, domain, company_name, industry, signal_note,

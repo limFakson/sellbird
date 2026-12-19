@@ -1,0 +1,423 @@
+"""Free, evidence-backed public email discovery (no paid API required).
+
+Instead of guessing ``first.last@domain.com`` when a company's team page
+lists names without addresses, this module looks for addresses that the
+company or its engineers have actually published in public places:
+
+1. **GitHub public orgs & commit metadata** — checks any ``github.com/<org>``
+   linked from the company's own site (or a GitHub org matching the domain
+   stem whose ``blog`` URL points to the company's domain). Public push
+   events and member profiles often carry real ``@domain`` work addresses
+   used by founders and engineers. Respects ``GITHUB_TOKEN`` if set in the
+   environment (5,000 req/hr) and degrades cleanly on unauthenticated rate
+   limits (60 req/hr).
+2. **Public web mentions** — one lightweight DuckDuckGo HTML query for
+   ``"@domain"`` to pick up ``@domain`` addresses published in press
+   releases, speaker bios, podcasts, docs, or partner directories.
+
+Every returned address is strictly scoped to ``domain`` (or a subdomain)
+and filtered against noreply/bot/placeholder addresses.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse
+
+import httpx
+
+logger = logging.getLogger("sellbird.free_email_discovery")
+
+GITHUB_API = "https://api.github.com"
+DDG_HTML = "https://html.duckduckgo.com/html/"
+HTTP_TIMEOUT = 8.0
+
+_GITHUB_RESERVED = frozenset({
+    "about", "apps", "blog", "collections", "contact", "customer-stories",
+    "enterprise", "events", "explore", "features", "issues", "join", "login",
+    "marketplace", "new", "notifications", "orgs", "pricing", "pulls",
+    "search", "security", "settings", "signup", "site", "sponsors", "team",
+    "topics", "trending", "users",
+})
+
+_GITHUB_LINK_RE = re.compile(
+    r"https?://(?:www\.)?github\.com/([A-Za-z0-9](?:[A-Za-z0-9\-]{0,37}[A-Za-z0-9])?)",
+    re.IGNORECASE,
+)
+
+_EMAIL_RE = re.compile(
+    r"\b([A-Za-z0-9][A-Za-z0-9._%+\-]{0,63}@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})\b"
+)
+
+_LINKEDIN_PROFILE_RE = re.compile(
+    r"https?://(?:[a-z]{2,3}\.)?linkedin\.com/in/[A-Za-z0-9\-_%]+",
+    re.IGNORECASE,
+)
+_SOCIAL_PROFILE_RE = re.compile(
+    r"https?://(?:www\.)?(?:instagram\.com|facebook\.com)/[A-Za-z0-9._\-]+",
+    re.IGNORECASE,
+)
+_DDG_UDDG_RE = re.compile(r'uddg=([^&"\']+)', re.IGNORECASE)
+
+_IGNORED_LOCALS = frozenset({
+    "noreply", "no-reply", "donotreply", "do-not-reply", "mailer-daemon",
+    "postmaster", "abuse", "dependabot", "renovate", "github-actions",
+    "bot", "example", "test", "user", "name", "email", "yourname",
+    "firstname.lastname", "first.last", "john.doe", "jane.doe",
+})
+
+_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+
+
+def _norm_domain(domain: str) -> str:
+    d = (domain or "").strip().lower()
+    if "://" in d:
+        d = urlparse(d).hostname or ""
+    d = d.split("/")[0].split(":")[0]
+    return d.removeprefix("www.")
+
+
+def _matches_domain(email: str, domain: str) -> bool:
+    email = (email or "").strip().lower()
+    if "@" not in email:
+        return False
+    local, _, host = email.partition("@")
+    if not local or not host:
+        return False
+    if local in _IGNORED_LOCALS or local.endswith("[bot]") or "noreply" in local:
+        return False
+    if "users.noreply.github.com" in host:
+        return False
+    host = host.removeprefix("www.")
+    return host == domain or host.endswith("." + domain)
+
+
+def extract_github_orgs(pages: list[tuple[str, str]] | None) -> list[str]:
+    """Return unique GitHub org/user slugs linked from the company's HTML pages."""
+    orgs: list[str] = []
+    seen: set[str] = set()
+    for _, html in pages or []:
+        if not html:
+            continue
+        for m in _GITHUB_LINK_RE.finditer(html):
+            slug = m.group(1).strip()
+            low = slug.lower()
+            if low in _GITHUB_RESERVED or low in seen:
+                continue
+            seen.add(low)
+            orgs.append(slug)
+            if len(orgs) >= 3:
+                return orgs
+    return orgs
+
+
+def _blog_matches_domain(blog_url: str, domain: str) -> bool:
+    if not blog_url:
+        return False
+    url = blog_url.strip()
+    if "://" not in url:
+        url = "https://" + url
+    host = _norm_domain(url)
+    return bool(host) and (host == domain or host.endswith("." + domain))
+
+
+def _emails_from_github_events(events: list, domain: str) -> list[str]:
+    found: list[str] = []
+    for ev in events or []:
+        if not isinstance(ev, dict):
+            continue
+        payload = ev.get("payload") or {}
+        for commit in payload.get("commits") or []:
+            if not isinstance(commit, dict):
+                continue
+            author = commit.get("author") or {}
+            email = (author.get("email") or "").strip().lower()
+            if _matches_domain(email, domain) and email not in found:
+                found.append(email)
+    return found
+
+
+async def discover_github_emails(
+    domain: str,
+    pages: list[tuple[str, str]] | None = None,
+    github_token: str = "",
+    client: httpx.AsyncClient | None = None,
+) -> list[str]:
+    """Find real ``@domain`` addresses from the company's public GitHub org.
+
+    Checks orgs explicitly linked from the company's website first; if none
+    are linked, tries the domain stem only when the GitHub org's ``blog``
+    field points back to ``domain`` (preventing false matches on unrelated
+    orgs with the same name).
+    """
+    domain = _norm_domain(domain)
+    if not domain:
+        return []
+
+    token = (github_token or os.environ.get("GITHUB_TOKEN", "")).strip()
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "sellbird-scout",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    linked_orgs = extract_github_orgs(pages)
+    stem = domain.split(".")[0]
+    candidates: list[tuple[str, bool]] = [(slug, True) for slug in linked_orgs]
+    if stem and len(stem) >= 3 and stem.lower() not in {s.lower() for s in linked_orgs}:
+        candidates.append((stem, False))
+
+    found: list[str] = []
+    owns_client = client is None
+    if owns_client:
+        client = httpx.AsyncClient(timeout=HTTP_TIMEOUT, follow_redirects=True)
+
+    try:
+        for slug, from_site in candidates:
+            try:
+                r = await client.get(f"{GITHUB_API}/orgs/{slug}", headers=headers)
+            except Exception as e:
+                logger.debug(f"GitHub org lookup failed for {slug}: {e}")
+                continue
+            if r.status_code in (403, 429):
+                logger.debug("GitHub API rate limit reached; skipping remaining orgs.")
+                break
+            if r.status_code != 200:
+                continue
+
+            org_data = r.json() if r.content else {}
+            if not isinstance(org_data, dict):
+                continue
+            # Unlinked stem guesses must verify via the org's own blog/email
+            org_email = (org_data.get("email") or "").strip().lower()
+            blog_ok = _blog_matches_domain(org_data.get("blog") or "", domain)
+            email_ok = _matches_domain(org_email, domain)
+            if not from_site and not (blog_ok or email_ok):
+                continue
+
+            if email_ok and org_email not in found:
+                found.append(org_email)
+
+            # Public org events often carry PushEvent commit author emails
+            try:
+                ev_r = await client.get(
+                    f"{GITHUB_API}/orgs/{slug}/events",
+                    params={"per_page": 30},
+                    headers=headers,
+                )
+                if ev_r.status_code == 200:
+                    for addr in _emails_from_github_events(ev_r.json(), domain):
+                        if addr not in found:
+                            found.append(addr)
+                elif ev_r.status_code in (403, 429):
+                    break
+            except Exception as e:
+                logger.debug(f"GitHub org events failed for {slug}: {e}")
+
+            if found:
+                break
+    finally:
+        if owns_client:
+            await client.aclose()
+
+    return found
+
+
+async def _ddg_search_html(query: str, client: httpx.AsyncClient) -> str:
+    """Fetch DuckDuckGo public HTML search results for ``query``."""
+    try:
+        r = await client.get(
+            f"{DDG_HTML}?q={quote_plus(query)}",
+            headers={"User-Agent": _USER_AGENT},
+        )
+        if r.status_code == 200 and r.text:
+            return r.text
+    except Exception as e:
+        logger.debug(f"DuckDuckGo lookup failed for {query!r}: {e}")
+    return ""
+
+
+def _extract_social_urls(html: str) -> tuple[str, list[str]]:
+    """Pull LinkedIn, Instagram, and Facebook profile URLs from DDG HTML."""
+    # DDG wraps outbound links in /l/?uddg=<url-encoded-target>
+    decoded_chunks = [html]
+    for m in _DDG_UDDG_RE.finditer(html):
+        decoded_chunks.append(unquote(m.group(1)))
+    blob = "\n".join(decoded_chunks)
+
+    linkedin_url = ""
+    social_urls: list[str] = []
+    for m in _LINKEDIN_PROFILE_RE.finditer(blob):
+        url = m.group(0).rstrip("/")
+        if not linkedin_url:
+            linkedin_url = url
+        if url not in social_urls:
+            social_urls.append(url)
+    for m in _SOCIAL_PROFILE_RE.finditer(blob):
+        url = m.group(0).rstrip("/")
+        low = url.lower()
+        if any(skip in low for skip in ("/p/", "/reel/", "/explore", "/sharer", "/login", "/help")):
+            continue
+        if url not in social_urls:
+            social_urls.append(url)
+    return linkedin_url, social_urls[:5]
+
+
+async def discover_web_emails(
+    domain: str,
+    client: httpx.AsyncClient | None = None,
+) -> list[str]:
+    """Find ``@domain`` addresses appearing in public DuckDuckGo search snippets."""
+    domain = _norm_domain(domain)
+    if not domain:
+        return []
+
+    owns_client = client is None
+    if owns_client:
+        client = httpx.AsyncClient(timeout=HTTP_TIMEOUT, follow_redirects=True)
+
+    found: list[str] = []
+    try:
+        html = await _ddg_search_html(f'"@{domain}"', client)
+        for m in _EMAIL_RE.finditer(html):
+            addr = m.group(1).strip().lower()
+            if _matches_domain(addr, domain) and addr not in found:
+                found.append(addr)
+    finally:
+        if owns_client:
+            await client.aclose()
+
+    return found
+
+
+async def discover_person_web_and_social(
+    first_name: str,
+    last_name: str,
+    domain: str,
+    company_name: str = "",
+    client: httpx.AsyncClient | None = None,
+) -> dict:
+    """Search public web & social snippets (LinkedIn, Instagram, Facebook) for a person.
+
+    1. Searches DuckDuckGo for ``"First Last" "@domain"`` to catch emails
+       published in bios, press releases, podcasts, or docs.
+    2. If no ``@domain`` email is found, searches public indexed snippets on
+       LinkedIn, Instagram, and Facebook for ``"First Last" "<company>"`` —
+       picking up any ``@domain`` email printed in a public bio/about snippet
+       plus any LinkedIn / Instagram / Facebook profile URL without hitting
+       login walls or anti-bot gates.
+
+    Returns ``{"emails": list[str], "linkedin_url": str, "social_urls": list[str]}``.
+    """
+    domain = _norm_domain(domain)
+    full_name = f"{(first_name or '').strip()} {(last_name or '').strip()}".strip()
+    if not full_name or not domain:
+        return {"emails": [], "linkedin_url": "", "social_urls": []}
+
+    owns_client = client is None
+    if owns_client:
+        client = httpx.AsyncClient(timeout=HTTP_TIMEOUT, follow_redirects=True)
+
+    emails: list[str] = []
+    linkedin_url = ""
+    social_urls: list[str] = []
+    try:
+        # Pass 1: direct person + @domain web search
+        html1 = await _ddg_search_html(f'"{full_name}" "@{domain}"', client)
+        for m in _EMAIL_RE.finditer(html1):
+            addr = m.group(1).strip().lower()
+            if _matches_domain(addr, domain) and addr not in emails:
+                emails.append(addr)
+        li1, soc1 = _extract_social_urls(html1)
+        if li1:
+            linkedin_url = li1
+        for u in soc1:
+            if u not in social_urls:
+                social_urls.append(u)
+
+        # Pass 2: social profile snippets (LinkedIn / Instagram / Facebook)
+        if not emails:
+            org_hint = (company_name or domain.split(".")[0]).strip()
+            social_q = (
+                f'"{full_name}" "{org_hint}" '
+                f'(site:linkedin.com/in OR site:instagram.com OR site:facebook.com)'
+            )
+            html2 = await _ddg_search_html(social_q, client)
+            for m in _EMAIL_RE.finditer(html2):
+                addr = m.group(1).strip().lower()
+                if _matches_domain(addr, domain) and addr not in emails:
+                    emails.append(addr)
+            li2, soc2 = _extract_social_urls(html2)
+            if li2 and not linkedin_url:
+                linkedin_url = li2
+            for u in soc2:
+                if u not in social_urls:
+                    social_urls.append(u)
+    finally:
+        if owns_client:
+            await client.aclose()
+
+    return {
+        "emails": emails,
+        "linkedin_url": linkedin_url,
+        "social_urls": social_urls[:5],
+    }
+
+
+async def discover_public_emails(
+    domain: str,
+    pages: list[tuple[str, str]] | None = None,
+    people: list[dict] | None = None,
+    company_name: str = "",
+    github_token: str = "",
+    allow_web: bool = True,
+    max_person_lookups: int = 2,
+) -> tuple[list[str], dict[tuple[str, str], dict]]:
+    """Combine free public sources (GitHub + web + social snippets) for ``@domain``.
+
+    Returns ``(emails, person_social_map)`` where ``person_social_map`` maps
+    ``(first_lower, last_lower)`` to ``{"linkedin_url": ..., "social_urls": [...]}``.
+    """
+    domain = _norm_domain(domain)
+    if not domain:
+        return [], {}
+
+    found: list[str] = []
+    person_social: dict[tuple[str, str], dict] = {}
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, follow_redirects=True) as client:
+        for addr in await discover_github_emails(
+            domain, pages=pages, github_token=github_token, client=client
+        ):
+            if addr not in found:
+                found.append(addr)
+
+        if allow_web and not found:
+            for addr in await discover_web_emails(domain, client=client):
+                if addr not in found:
+                    found.append(addr)
+
+        if allow_web and not found and people:
+            for person in people[:max_person_lookups]:
+                fn = (person.get("first_name") or "").strip()
+                ln = (person.get("last_name") or "").strip()
+                if not (fn and ln):
+                    continue
+                res = await discover_person_web_and_social(
+                    fn, ln, domain, company_name=company_name, client=client
+                )
+                for addr in res["emails"]:
+                    if addr not in found:
+                        found.append(addr)
+                if res["linkedin_url"] or res["social_urls"]:
+                    person_social[(fn.lower(), ln.lower())] = {
+                        "linkedin_url": res["linkedin_url"],
+                        "social_urls": res["social_urls"],
+                    }
+
+    return found, person_social
