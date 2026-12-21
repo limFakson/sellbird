@@ -304,3 +304,25 @@ async def test_find_email_mx_fallback_only_for_published_own_not_guess(state, mo
     assert published.email == "jane.doe@acme.com"
     assert published.status == "risky"
     assert not published.verified
+
+
+@pytest.mark.asyncio
+async def test_find_email_proven_pattern_and_accent_folding(state, monkeypatch):
+    async def good_mx(domain):
+        return "aspmx.l.google.com"
+    monkeypatch.setattr(ef, "get_mx_host", good_mx)
+    monkeypatch.setattr(ef, "_hunter_api_key", lambda: "")
+
+    # Accent folding: Tomás -> tomas, José -> jose
+    assert ef.build_email("{f}.{l}", "Tomás", "Rodrigues", "acme.io") == "tomas.rodrigues@acme.io"
+    assert ef.build_email("{fi}{l}", "José", "Merlo", "acme.io") == "jmerlo@acme.io"
+
+    # Proven domain pattern learned from a real employee address upgrades CEO to 'risky'
+    ceo = await find_email(
+        "Eric", "Christopher", "zylo.com", env=Env(), state=state,
+        known_emails=[("nteets@zylo.com", "Nick", "Teets")],
+        allow_published_mx_fallback=True,
+    )
+    assert ceo.email == "echristopher@zylo.com"
+    assert ceo.status == "risky"
+    assert not ceo.verified

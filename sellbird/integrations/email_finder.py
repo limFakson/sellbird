@@ -24,6 +24,7 @@ import logging
 import os
 import random
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
@@ -99,7 +100,8 @@ def _clean_domain(domain: str) -> str:
 
 
 def _clean_name_part(value: str) -> str:
-    return re.sub(r"[^a-z]", "", (value or "").lower())
+    folded = unicodedata.normalize("NFKD", value or "").encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z]", "", folded.lower())
 
 
 def build_email(pattern: str, first: str, last: str, domain: str) -> str:
@@ -869,8 +871,9 @@ async def find_email(
             pass
 
     if status is None:
+        proven_pattern = source not in DEFAULT_SOURCES and confidence >= 0.7
         if (
-            is_published_own
+            (is_published_own or proven_pattern)
             and allow_published_mx_fallback
             and not _has_verifier(env)
             and domain not in DISPOSABLE_DOMAINS
