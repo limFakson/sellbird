@@ -31,6 +31,7 @@ import httpx
 logger = logging.getLogger("sellbird.free_email_discovery")
 
 GITHUB_API = "https://api.github.com"
+SERPER_API = "https://google.serper.dev/search"
 DDG_HTML = "https://html.duckduckgo.com/html/"
 HTTP_TIMEOUT = 8.0
 
@@ -59,7 +60,24 @@ _SOCIAL_PROFILE_RE = re.compile(
     r"https?://(?:www\.)?(?:instagram\.com|facebook\.com)/[A-Za-z0-9._\-]+",
     re.IGNORECASE,
 )
-_DDG_UDDG_RE = re.compile(r'uddg=([^&"\']+)', re.IGNORECASE)
+_GENERIC_INBOX_LOCALS = frozenset({
+    "info", "hello", "hi", "contact", "sales", "support", "help", "admin",
+    "office", "team", "general", "enquiries", "inquiries", "mail", "press",
+    "media", "marketing", "billing", "hr", "careers", "jobs", "legal",
+    "privacy", "security", "feedback", "service", "services", "customerservice",
+})
+
+_LINKEDIN_TITLE_RE = re.compile(
+    r"<a[^>]+class=[\"'][^\"']*result__a[^\"']*[\"'][^>]+href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>",
+    re.IGNORECASE | re.DOTALL,
+)
+_TAG_RE = re.compile(r"<[^>]+>")
+_EXEC_TITLE_RE = re.compile(
+    r"\b(co-?founder|founder|ceo|chief executive|cto|chief technology|"
+    r"vp of engineering|vp engineering|head of product|head of growth|"
+    r"vp of marketing|managing director|president|owner)\b",
+    re.IGNORECASE,
+)
 
 _IGNORED_LOCALS = frozenset({
     "noreply", "no-reply", "donotreply", "do-not-reply", "mailer-daemon",
@@ -263,7 +281,39 @@ async def discover_github_emails(
             except Exception as e:
                 logger.debug(f"GitHub org events failed for {slug}: {e}")
 
-            if found:
+            # Fallback to recent commits on top 2 pushed public repos when
+            # events didn't yield a personal @domain address.
+            if not any(_is_personal_email(a) for a in found):
+                try:
+                    repos_r = await client.get(
+                        f"{GITHUB_API}/orgs/{slug}/repos",
+                        params={"sort": "pushed", "per_page": 2},
+                        headers=headers,
+                    )
+                    if repos_r.status_code == 200 and isinstance(repos_r.json(), list):
+                        for repo in repos_r.json()[:2]:
+                            rname = repo.get("name") if isinstance(repo, dict) else ""
+                            if not rname:
+                                continue
+                            cm_r = await client.get(
+                                f"{GITHUB_API}/repos/{slug}/{rname}/commits",
+                                params={"per_page": 10},
+                                headers=headers,
+                            )
+                            if cm_r.status_code == 200 and isinstance(cm_r.json(), list):
+                                for cm in cm_r.json():
+                                    author = ((cm.get("commit") or {}).get("author") or {}) if isinstance(cm, dict) else {}
+                                    email = (author.get("email") or "").strip().lower()
+                                    if _matches_domain(email, domain) and email not in found:
+                                        found.append(email)
+                            elif cm_r.status_code in (403, 429):
+                                break
+                    elif repos_r.status_code in (403, 429):
+                        break
+                except Exception as e:
+                    logger.debug(f"GitHub repo commits failed for {slug}: {e}")
+
+            if any(_is_personal_email(a) for a in found):
                 break
     finally:
         if owns_client:
@@ -272,8 +322,142 @@ async def discover_github_emails(
     return found
 
 
+_DDG_UDDG_RE = re.compile(r'uddg=([^&"\']+)', re.IGNORECASE)
+
+
+def _is_personal_email(email: str) -> bool:
+    local = (email or "").strip().lower().partition("@")[0]
+    return bool(local) and local not in _GENERIC_INBOX_LOCALS and local not in _IGNORED_LOCALS
+
+
+def _clean_company_hint(company_name: str, domain: str) -> str:
+    """Short, searchable company name (strips SEO taglines like ' | AI Dev Co')."""
+    raw = (company_name or "").strip()
+    if raw:
+        raw = re.split(r"\s*[|–—:]\s*|\s+-\s+", raw, maxsplit=1)[0].strip()
+        raw = re.sub(r"[™®©]", "", raw).strip()
+        if 2 <= len(raw) <= 45:
+            return raw
+    return _norm_domain(domain).split(".")[0]
+
+
+def parse_linkedin_people_from_ddg(
+    html: str, company_name: str, domain: str
+) -> list[dict]:
+    """Extract decision-maker (CEO/Founder/CTO) records from DDG LinkedIn results."""
+    from html import unescape
+    from sellbird.collectors import people as people_mod
+
+    hint = _clean_company_hint(company_name, domain).lower()
+    stem = _norm_domain(domain).split(".")[0].lower()
+    people: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+
+    for m in _LINKEDIN_TITLE_RE.finditer(html or ""):
+        raw_href, raw_title = m.group(1), m.group(2)
+        uddg = _DDG_UDDG_RE.search(raw_href)
+        href = unescape(unquote(uddg.group(1))) if uddg else unescape(raw_href)
+        if not _LINKEDIN_PROFILE_RE.match(href):
+            continue
+        li_url = _LINKEDIN_PROFILE_RE.match(href).group(0).rstrip("/")
+        title_text = re.sub(r"\s+", " ", unescape(_TAG_RE.sub("", raw_title))).strip()
+        # Strip trailing "| LinkedIn" or "- LinkedIn"
+        title_text = re.sub(r"\s*[|–—-]\s*LinkedIn\s*$", "", title_text, flags=re.IGNORECASE).strip()
+        if not title_text:
+            continue
+
+        # Typical LinkedIn title: "Jane Doe - Co-Founder & CEO - Acme"
+        parts = [p.strip() for p in re.split(r"\s+[–—-]\s+|\s*\|\s*", title_text) if p.strip()]
+        if len(parts) < 2:
+            continue
+        name_part = parts[0]
+        rest = " - ".join(parts[1:])
+        rest_low = rest.lower()
+        # Must mention an executive role AND reference the company or domain stem
+        if not _EXEC_TITLE_RE.search(rest):
+            continue
+        if hint not in rest_low and (len(stem) < 3 or stem not in rest_low):
+            continue
+
+        split = people_mod.split_person_name(name_part)
+        if not split:
+            continue
+        first, last = split
+        key = (first.lower(), last.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+
+        role_match = _EXEC_TITLE_RE.search(rest)
+        role = parts[1][:120] if _EXEC_TITLE_RE.search(parts[1]) else (role_match.group(0) if role_match else "Founder")
+        owner = bool(re.search(r"\b(founder|ceo|owner|chief executive)\b", role, re.IGNORECASE))
+        people.append({
+            "first_name": first,
+            "last_name": last,
+            "title": role,
+            "owner": owner,
+            "rank": 10 if owner else 7,
+            "source": "linkedin_web_discovery",
+            "evidence": f"{first} {last} — {rest}"[:240],
+            "evidence_url": li_url,
+            "linkedin_url": li_url,
+        })
+        if len(people) >= 3:
+            break
+    return people
+
+
+async def discover_decision_makers_via_web(
+    company_name: str,
+    domain: str,
+    client: httpx.AsyncClient | None = None,
+) -> list[dict]:
+    """Find CEO/Founder/CTO names + LinkedIn URLs when a company site has no team page."""
+    domain = _norm_domain(domain)
+    hint = _clean_company_hint(company_name, domain)
+    if not hint or len(hint) < 2:
+        return []
+
+    owns_client = client is None
+    if owns_client:
+        client = httpx.AsyncClient(timeout=HTTP_TIMEOUT, follow_redirects=True)
+    try:
+        q = f'"{hint}" (CEO OR Founder OR "Co-Founder" OR CTO) site:linkedin.com/in'
+        html = await _ddg_search_html(q, client)
+        return parse_linkedin_people_from_ddg(html, company_name, domain)
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
 async def _ddg_search_html(query: str, client: httpx.AsyncClient) -> str:
-    """Fetch DuckDuckGo public HTML search results for ``query``."""
+    """Search public web results: uses Serper JSON API when SERPER_API_KEY
+    is configured (reliable, 2,500 free Google queries), else falls back to
+    DuckDuckGo public HTML."""
+    serper_key = os.environ.get("SERPER_API_KEY", "").strip()
+    if serper_key:
+        try:
+            r = await client.post(
+                SERPER_API,
+                headers={"X-API-KEY": serper_key, "Content-Type": "application/json"},
+                json={"q": query, "num": 10},
+            )
+            if r.status_code == 200:
+                data = r.json()
+                parts = []
+                for item in data.get("organic") or []:
+                    link = item.get("link") or ""
+                    title = item.get("title") or ""
+                    snippet = item.get("snippet") or ""
+                    parts.append(
+                        f'<a class="result__a" href="{link}">{title}</a>'
+                        f'<div class="result__snippet">{snippet}</div>'
+                    )
+                if parts:
+                    return "\n".join(parts)
+        except Exception as e:
+            logger.debug(f"Serper search failed for {query!r}: {e}")
+
     try:
         r = await client.get(
             f"{DDG_HTML}?q={quote_plus(query)}",
@@ -394,12 +578,13 @@ async def discover_person_web_and_social(
             if u not in social_urls:
                 social_urls.append(u)
 
-        # Pass 2: social profile snippets (LinkedIn / Instagram / Facebook)
+        # Pass 2: social & bio snippets (LinkedIn / Instagram / Facebook / contact)
         # Accepts both @domain and matched commercial emails (gmail/yahoo/outlook/etc.)
         if not emails and not personal_emails:
+            hint = _clean_company_hint(org_hint, domain)
             social_q = (
-                f'"{full_name}" "{org_hint}" '
-                f'(site:linkedin.com/in OR site:instagram.com OR site:facebook.com)'
+                f'"{full_name}" "{hint}" '
+                f'(email OR "@gmail.com" OR site:linkedin.com/in OR site:instagram.com OR site:facebook.com)'
             )
             html2 = await _ddg_search_html(social_q, client)
             _collect_emails(html2)
@@ -428,12 +613,13 @@ async def discover_public_emails(
     company_name: str = "",
     github_token: str = "",
     allow_web: bool = True,
-    max_person_lookups: int = 2,
+    max_person_lookups: int = 3,
 ) -> tuple[list[str], dict[tuple[str, str], dict]]:
     """Combine free public sources (GitHub + web + social snippets) for ``@domain``.
 
-    Returns ``(emails, person_social_map)`` where ``person_social_map`` maps
-    ``(first_lower, last_lower)`` to ``{"linkedin_url": ..., "social_urls": [...]}``.
+    Generic inboxes (``info@``, ``sales@``) never short-circuit per-person
+    lookups, so named decision-makers (CEO/Founder/CTO) still get searched
+    for their direct corporate or matched commercial email.
     """
     domain = _norm_domain(domain)
     if not domain:
@@ -448,12 +634,12 @@ async def discover_public_emails(
             if addr not in found:
                 found.append(addr)
 
-        if allow_web and not found:
+        if allow_web and not any(_is_personal_email(a) for a in found):
             for addr in await discover_web_emails(domain, client=client):
                 if addr not in found:
                     found.append(addr)
 
-        if allow_web and not found and people:
+        if allow_web and people and not any(_is_personal_email(a) for a in found):
             for person in people[:max_person_lookups]:
                 fn = (person.get("first_name") or "").strip()
                 ln = (person.get("last_name") or "").strip()

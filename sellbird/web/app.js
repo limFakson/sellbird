@@ -2257,8 +2257,9 @@ function renderContacts() {
     return;
   }
   let html = '<div class="table-card"><table class="nowrap"><thead><tr><th>Name</th><th>Company</th><th>Email</th>' +
-    '<th>Score</th><th>Status</th><th>Source</th><th>Added</th><th></th></tr></thead><tbody>';
+    '<th>Mail status</th><th>Score</th><th>Status</th><th>Source</th><th>Added</th><th></th></tr></thead><tbody>';
   for (const [p, i] of rows) {
+    const trailOpen = _trail.id === p.id;
     html += '<tr><td><div class="cell-row"><span class="avatar">' + initials(p.first_name, p.last_name) + '</span>' +
         '<div class="cell-stack"><span class="cell-main">' + escHtml(p.first_name) + ' ' + escHtml(p.last_name) + '</span>' +
         '<span class="cell-sub">' + escHtml(p.title) + '</span></div></div></td>' +
@@ -2268,20 +2269,133 @@ function renderContacts() {
           (p.phone_verified ? ' <span class="verified" title="Phone verified">&#10003;</span>' : '') : '']
           .filter(Boolean).join(' · ') + '</span>' +
         '</div></td>' +
+      '<td>' + mailStagePill(p) + '</td>' +
       '<td>' + (p.score || p.score === 0 ? meterHtml(p.score) : '') + '</td>' +
       '<td>' + badge(p.status) + '</td>' +
       '<td class="muted">' + sourceLabel(p.source) + '</td>' +
       '<td class="muted" style="white-space:nowrap">' + relTime(p.created_at) + '</td>' +
-      '<td><div class="cell-row">' + (p.status === 'opted_out' || p.opt_out_undone || _optOut.id === p.id
+      '<td><div class="cell-row">' +
+        '<button class="btn btn-ghost btn-sm" onclick="toggleContactTrail(' + i + ')" ' +
+          'aria-expanded="' + trailOpen + '" title="View sent emails and reply trail">' +
+          (trailOpen ? 'Hide trail' : 'Trail') + '</button>' +
+        (p.status === 'opted_out' || p.opt_out_undone || _optOut.id === p.id
         ? '<button class="btn btn-ghost btn-sm" onclick="toggleOptOut(' + i + ')" ' +
           'aria-expanded="' + (_optOut.id === p.id) + '" title="What made Sellbird stop emailing them">' +
           (p.status === 'opted_out' ? 'Why?' : 'Opt-out history') + '</button>' : '') +
         '<button class="btn btn-ghost btn-sm row-action" onclick="fbProspect(' + i + ')" ' +
         'title="Leave feedback on this contact">Feedback</button></div></td></tr>';
-    if (_optOut.id === p.id) html += '<tr class="detail-row"><td colspan="8">' + optOutPanel(p) + '</td></tr>';
+    if (trailOpen) html += '<tr class="detail-row"><td colspan="9">' + contactTrailPanel(p) + '</td></tr>';
+    if (_optOut.id === p.id) html += '<tr class="detail-row"><td colspan="9">' + optOutPanel(p) + '</td></tr>';
   }
   rowsEl.innerHTML = html + '</tbody></table></div>' +
     '<div class="table-foot">' + rows.length + ' of ' + _prospects.length + ' contacts</div>';
+}
+
+function mailStagePill(p) {
+  const stage = p.mail_stage || 'idle';
+  const labels = {
+    replied:   p.reply_count ? 'Replied (' + p.reply_count + ')' : 'Replied',
+    sending:   'Sending…',
+    sent:      p.sent_count ? 'Sent (' + p.sent_count + ')' : 'Sent',
+    scheduled: p.queued_count ? 'Scheduled (' + p.queued_count + ')' : 'Scheduled',
+    preparing: 'Preparing',
+    failed:    'Failed',
+    idle:      'Not started',
+  };
+  let sub = '';
+  if (stage === 'sent' && p.last_sent_at) sub = 'sent ' + relTime(p.last_sent_at);
+  else if (stage === 'scheduled' && p.next_send_at) sub = 'next ' + relTime(p.next_send_at);
+  else if (stage === 'replied' && p.last_sent_at) sub = p.sent_count + ' sent';
+  return '<div class="cell-stack"><span class="mail-pill is-' + escHtml(stage) + '">' +
+    '<span class="mp-dot" aria-hidden="true"></span>' + escHtml(labels[stage] || stage) + '</span>' +
+    (sub ? '<span class="cell-sub">' + escHtml(sub) + '</span>' : '') + '</div>';
+}
+
+// Per-contact chronological mail & reply trail (sent emails, scheduled steps, replies).
+let _trail = {id: null, data: null, loading: false};
+
+async function toggleContactTrail(i, forceReload) {
+  const p = _prospects[i];
+  if (!p) return;
+  if (!forceReload && _trail.id === p.id) {
+    _trail = {id: null, data: null, loading: false};
+    renderContacts();
+    return;
+  }
+  _trail = {id: p.id, data: null, loading: true};
+  renderContacts();
+  const data = await api('/api/prospects/' + encodeURIComponent(p.id) + '/timeline');
+  if (_trail.id !== p.id) return;
+  _trail = {id: p.id, data: data || {error: true}, loading: false};
+  renderContacts();
+}
+
+function contactTrailPanel(p) {
+  const idx = _prospects.findIndex(x => x.id === p.id);
+  const fullName = [p.first_name, p.last_name].filter(Boolean).join(' ') || p.company || p.email;
+  let head = '<div class="trail-head">' +
+    '<div class="trail-head-title">' + escHtml(fullName) + ' · ' + mailStagePill(p) + '</div>' +
+    '<div class="trail-head-meta">' +
+      (p.linkedin_url ? '<a href="' + escHtml(p.linkedin_url) + '" target="_blank" rel="noopener">LinkedIn ↗</a>' : '') +
+      '<button class="btn btn-ghost btn-sm" onclick="toggleContactTrail(' + idx + ', true)">Refresh</button>' +
+    '</div></div>';
+
+  if (_trail.loading) {
+    return '<div class="trail-panel">' + head + '<p class="muted">Loading mail trail…</p></div>';
+  }
+  const d = _trail.data;
+  if (!d || d.error) {
+    return '<div class="trail-panel">' + head + '<p class="muted">Could not load trail.</p></div>';
+  }
+  const events = d.events || [];
+  if (!events.length) {
+    return '<div class="trail-panel">' + head +
+      '<p class="muted">No emails prepared or sent yet for this contact.</p></div>';
+  }
+
+  const statusNodeClass = ev => {
+    if (ev.type === 'reply') return 'node-reply';
+    if (ev.type === 'outbound_reply') return 'node-sent';
+    if (ev.status === 'sent') return 'node-sent';
+    if (ev.status === 'sending') return 'node-sending';
+    if (ev.status === 'approved') return 'node-scheduled';
+    if (ev.status === 'pending_review') return 'node-preparing';
+    if (ev.status === 'failed' || ev.status === 'rejected') return 'node-failed';
+    return '';
+  };
+  const statusLabel = ev => {
+    if (ev.type === 'reply') return 'Reply from ' + (p.first_name || 'contact');
+    if (ev.type === 'outbound_reply') return 'Your reply · Sent';
+    const stepLbl = ev.kind === 'reply' ? 'Reply draft' : 'Email ' + (ev.step || 1);
+    const map = {
+      sent: 'Sent', sending: 'Sending now…', approved: 'Scheduled',
+      pending_review: 'Preparing / Needs review', failed: 'Failed', rejected: 'Rejected',
+    };
+    return stepLbl + ' · ' + (map[ev.status] || ev.status);
+  };
+
+  let items = '';
+  for (const ev of events) {
+    const cls = statusNodeClass(ev);
+    const isOpen = (ev.status === 'sent' || ev.type === 'reply' || ev.type === 'outbound_reply') ? ' open' : '';
+    const whenText = ev.sent_at
+      ? 'Sent ' + relTime(ev.sent_at)
+      : (ev.send_at ? 'Scheduled ' + relTime(ev.send_at) : (ev.timestamp ? relTime(ev.timestamp) : ''));
+    items += '<li class="trail-node ' + cls + '">' +
+      '<div class="trail-node-top">' +
+        '<span class="trail-node-label">' + escHtml(statusLabel(ev)) +
+          (ev.intent ? ' ' + badge(ev.intent) : '') + '</span>' +
+        '<span class="trail-node-when">' + escHtml(whenText) + '</span>' +
+      '</div>' +
+      (ev.subject ? '<div class="trail-node-subject">' + escHtml(ev.subject) + '</div>' : '') +
+      (ev.body ? '<details class="trail-disclosure"' + isOpen + '>' +
+        '<summary>Message content</summary>' +
+        '<div class="trail-body">' + escHtml(ev.body) + '</div>' +
+      '</details>' : '') +
+      (ev.error ? '<div class="trail-error">Error: ' + escHtml(ev.error) + '</div>' : '') +
+    '</li>';
+  }
+  return '<div class="trail-panel">' + head + '<ol class="trail-rail">' + items + '</ol></div>';
 }
 
 // Why someone is opted out, and undoing it. Sellbird never moves anyone off

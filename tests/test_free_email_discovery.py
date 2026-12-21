@@ -211,3 +211,55 @@ async def test_scout_uses_discovered_commercial_email_when_domain_email_is_guess
     assert contacts[0].email == "janedoe.dev@gmail.com"
     assert contacts[0].email_status == "risky"
     assert contacts[0].linkedin_url == "https://www.linkedin.com/in/janedoe"
+
+
+def test_parse_linkedin_people_from_ddg_extracts_ceo_and_ignores_unrelated():
+    html = (
+        '<a class="result__a" href="/l/?uddg=https%3A%2F%2Fwww.linkedin.com%2Fin%2Falex-rivera-ceo">'
+        'Alex Rivera - Co-Founder &amp; CEO - Acme | LinkedIn</a>'
+        '<a class="result__a" href="/l/?uddg=https%3A%2F%2Fwww.linkedin.com%2Fin%2Fother-person">'
+        'Bob Smith - CEO - TotallyDifferentCo | LinkedIn</a>'
+        '<a class="result__a" href="/l/?uddg=https%3A%2F%2Fwww.linkedin.com%2Fin%2Fsara-chen-cto">'
+        'Sara Chen - CTO at Acme | LinkedIn</a>'
+    )
+    people = fed.parse_linkedin_people_from_ddg(html, "Acme | B2B SaaS", "acme.io")
+    assert len(people) == 2
+    assert people[0]["first_name"] == "Alex"
+    assert people[0]["last_name"] == "Rivera"
+    assert people[0]["owner"] is True
+    assert people[0]["linkedin_url"] == "https://www.linkedin.com/in/alex-rivera-ceo"
+    assert people[1]["first_name"] == "Sara"
+    assert people[1]["owner"] is False
+
+
+@pytest.mark.asyncio
+async def test_generic_inbox_does_not_skip_per_person_lookup(monkeypatch):
+    async def fake_gh(*args, **kwargs):
+        return []
+
+    async def fake_web(*args, **kwargs):
+        return ["info@acme.io"]  # generic inbox only
+
+    person_called = []
+
+    async def fake_person(fn, ln, domain, **kwargs):
+        person_called.append((fn, ln))
+        return {
+            "emails": ["alex@acme.io"],
+            "personal_emails": [],
+            "linkedin_url": "https://www.linkedin.com/in/alex-rivera",
+            "social_urls": [],
+        }
+
+    monkeypatch.setattr(fed, "discover_github_emails", fake_gh)
+    monkeypatch.setattr(fed, "discover_web_emails", fake_web)
+    monkeypatch.setattr(fed, "discover_person_web_and_social", fake_person)
+
+    emails, social = await fed.discover_public_emails(
+        "acme.io",
+        people=[{"first_name": "Alex", "last_name": "Rivera"}],
+        company_name="Acme",
+    )
+    assert person_called == [("Alex", "Rivera")]
+    assert "alex@acme.io" in emails
+    assert social[("alex", "rivera")]["linkedin_url"] == "https://www.linkedin.com/in/alex-rivera"

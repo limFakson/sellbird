@@ -49,7 +49,9 @@ from sellbird.integrations.email_finder import (
     DEFAULT_PATTERN, SMALL_BUSINESS_PATTERN, _has_verifier, find_email,
     site_email_evidence, verify_published_address,
 )
-from sellbird.integrations.free_email_discovery import discover_public_emails
+from sellbird.integrations.free_email_discovery import (
+    discover_decision_makers_via_web, discover_public_emails,
+)
 from sellbird.integrations.linkedin import LinkedInAutomation
 from sellbird.models.company import Company
 from sellbird.models.prospect import COMPANY_INBOX_SOURCE, Prospect
@@ -1700,12 +1702,25 @@ Respond ONLY with the JSON array."""
                 if addr not in addresses:
                     addresses.append(addr)
 
-        # When running without a paid verifier and the site named people
-        # without publishing their addresses, check free public evidence
-        # (company GitHub org commits + public web mentions) before falling
-        # back to pattern guesses.
+        # When running without a paid verifier:
+        # 1. If the company's own site named nobody (no /team page), look up
+        #    the CEO / Founder / CTO via public LinkedIn search snippets.
+        # 2. If named people lack a published email on the site, check free
+        #    public evidence (GitHub org commits + web + social snippets).
         email_cfg = getattr(getattr(getattr(self, "config", None), "channels", None), "email", None)
         allow_pub_mx = bool(getattr(email_cfg, "allow_published_without_verifier", False))
+        if allow_pub_mx and not _has_verifier(getattr(self, "env", None)):
+            if not found:
+                try:
+                    found = await discover_decision_makers_via_web(site_name or domain, domain)
+                    if found:
+                        logger.info(
+                            f"Scout: Discovered {len(found)} decision-maker(s) for "
+                            f"{self._host(domain)} via public LinkedIn snippets"
+                        )
+                except Exception as e:
+                    logger.debug(f"Decision-maker web discovery failed for {domain}: {e}")
+
         if found and allow_pub_mx and not _has_verifier(getattr(self, "env", None)):
             key = self._host(domain)
             named_pairs = [(p["first_name"], p["last_name"]) for p in found]

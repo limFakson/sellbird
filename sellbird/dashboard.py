@@ -1195,9 +1195,143 @@ async def get_prospects():
     undone = {r["pid"] for r in await query_db(
         "SELECT DISTINCT json_extract(details_json, '$.prospect_id') AS pid FROM actions "
         "WHERE action_type = 'opt_out_undone' AND json_valid(details_json)")}
+
+    pids = [r["id"] for r in rows if r.get("id")]
+    outbox_stats: dict[str, dict] = {}
+    reply_counts: dict[str, int] = {}
+    if pids:
+        for o in await query_db(
+            "SELECT prospect_id, status, send_at, sent_at FROM outbox "
+            f"WHERE prospect_id IN ({_in(pids)}) ORDER BY step ASC, created_at ASC",
+            tuple(pids),
+        ):
+            st = outbox_stats.setdefault(o["prospect_id"], {
+                "sent": 0, "approved": 0, "pending": 0, "sending": 0, "failed": 0,
+                "next_send_at": "", "last_sent_at": "",
+            })
+            status = o.get("status") or ""
+            if status == "sent":
+                st["sent"] += 1
+                if o.get("sent_at") and o["sent_at"] > st["last_sent_at"]:
+                    st["last_sent_at"] = o["sent_at"]
+            elif status == "sending":
+                st["sending"] += 1
+            elif status == "approved":
+                st["approved"] += 1
+                if o.get("send_at") and (not st["next_send_at"] or o["send_at"] < st["next_send_at"]):
+                    st["next_send_at"] = o["send_at"]
+            elif status == "pending_review":
+                st["pending"] += 1
+            elif status == "failed":
+                st["failed"] += 1
+
+        for c in await query_db(
+            f"SELECT prospect_id, thread_json FROM conversations WHERE prospect_id IN ({_in(pids)})",
+            tuple(pids),
+        ):
+            try:
+                thread = json.loads(c.get("thread_json") or "[]")
+            except (json.JSONDecodeError, TypeError):
+                thread = []
+            inbound = sum(1 for m in thread if isinstance(m, dict) and m.get("sender") == "prospect")
+            reply_counts[c["prospect_id"]] = reply_counts.get(c["prospect_id"], 0) + inbound
+
     for r in rows:
-        r["opt_out_undone"] = r.get("id") in undone
+        pid = r.get("id")
+        r["opt_out_undone"] = pid in undone
+        st = outbox_stats.get(pid) or {}
+        replies = reply_counts.get(pid, 0)
+        sent = st.get("sent", 0)
+        sending = st.get("sending", 0)
+        approved = st.get("approved", 0)
+        pending = st.get("pending", 0)
+        failed = st.get("failed", 0)
+
+        if replies > 0 or r.get("status") in ("replied", "interested", "meeting"):
+            stage = "replied"
+        elif sending > 0:
+            stage = "sending"
+        elif sent > 0:
+            stage = "sent"
+        elif approved > 0:
+            stage = "scheduled"
+        elif pending > 0 or r.get("status") == "new":
+            stage = "preparing"
+        elif failed > 0:
+            stage = "failed"
+        else:
+            stage = "idle"
+
+        r["mail_stage"] = stage
+        r["sent_count"] = sent
+        r["queued_count"] = approved + pending + sending
+        r["reply_count"] = replies
+        r["next_send_at"] = st.get("next_send_at", "")
+        r["last_sent_at"] = st.get("last_sent_at", "")
     return rows
+
+
+@app.get("/api/prospects/{prospect_id}/timeline")
+async def get_prospect_timeline(prospect_id: str):
+    """Full chronological mail & reply trail for one contact."""
+    p_rows = await query_db("SELECT * FROM prospects WHERE id = ? LIMIT 1", (prospect_id,))
+    if not p_rows:
+        raise HTTPException(status_code=404, detail="Prospect not found")
+    prospect = p_rows[0]
+
+    outbox_rows = await query_db(
+        "SELECT id, campaign_id, step, kind, to_email, subject, body, status, "
+        "send_at, sent_at, error, provider, approved_by, created_at "
+        "FROM outbox WHERE prospect_id = ? ORDER BY COALESCE(sent_at, send_at, created_at) ASC, step ASC",
+        (prospect_id,),
+    )
+    convo_rows = await query_db(
+        "SELECT id, intent, stage, status, thread_json, created_at, updated_at "
+        "FROM conversations WHERE prospect_id = ? ORDER BY created_at ASC",
+        (prospect_id,),
+    )
+
+    events: list[dict] = []
+    for o in outbox_rows:
+        status = o.get("status") or ""
+        when = o.get("sent_at") or o.get("send_at") or o.get("created_at") or ""
+        events.append({
+            "type": "outbox",
+            "id": o["id"],
+            "step": o.get("step") or 1,
+            "kind": o.get("kind") or "sequence",
+            "status": status,
+            "subject": o.get("subject") or "",
+            "body": o.get("body") or "",
+            "timestamp": when,
+            "send_at": o.get("send_at") or "",
+            "sent_at": o.get("sent_at") or "",
+            "error": o.get("error") or "",
+            "approved_by": o.get("approved_by") or "",
+        })
+
+    for c in convo_rows:
+        try:
+            thread = json.loads(c.get("thread_json") or "[]")
+        except (json.JSONDecodeError, TypeError):
+            thread = []
+        for idx, m in enumerate(thread):
+            if not isinstance(m, dict):
+                continue
+            is_inbound = m.get("sender") == "prospect"
+            events.append({
+                "type": "reply" if is_inbound else "outbound_reply",
+                "id": f"{c['id']}-{idx}",
+                "status": "received" if is_inbound else "sent",
+                "sender": m.get("sender") or ("prospect" if is_inbound else "sellbird"),
+                "subject": m.get("subject") or "",
+                "body": m.get("content") or m.get("body") or "",
+                "timestamp": m.get("timestamp") or c.get("updated_at") or "",
+                "intent": c.get("intent") or "",
+            })
+
+    events.sort(key=lambda e: (e.get("timestamp") or "9999", 0 if e["type"] == "outbox" else 1))
+    return {"prospect": prospect, "events": events}
 
 
 def _state():
