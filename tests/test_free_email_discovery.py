@@ -263,3 +263,36 @@ async def test_generic_inbox_does_not_skip_per_person_lookup(monkeypatch):
     assert person_called == [("Alex", "Rivera")]
     assert "alex@acme.io" in emails
     assert social[("alex", "rivera")]["linkedin_url"] == "https://www.linkedin.com/in/alex-rivera"
+
+
+def test_parse_linkedin_people_from_tinyfish_snippet_format():
+    html = (
+        '<a class="result__a" href="https://linkedin.com/in/benpipp">Ben Pippenger</a>'
+        '<div class="result__snippet">### Co-Founder at Zylo - Dates: June 2016 - Present</div>'
+    )
+    people = fed.parse_linkedin_people_from_ddg(html, "Zylo", "zylo.com")
+    assert len(people) == 1
+    assert people[0]["first_name"] == "Ben"
+    assert people[0]["last_name"] == "Pippenger"
+    assert people[0]["owner"] is True
+    assert people[0]["linkedin_url"] == "https://linkedin.com/in/benpipp"
+
+
+@pytest.mark.asyncio
+async def test_confirm_github_contact_role_via_linkedin_snippet(monkeypatch):
+    async def fake_search(query, client):
+        return (
+            '<a class="result__a" href="https://linkedin.com/in/nick-teets">Nick Teets</a>'
+            '<div class="result__snippet">Director of Engineering at Zylo · Indianapolis</div>'
+        )
+
+    monkeypatch.setattr(fed, "_ddg_search_html", fake_search)
+    confirmed = await fed.confirm_github_contact_role(
+        {"first_name": "Nick", "last_name": "Teets", "email": "nteets@zylo.com"},
+        "Zylo",
+        "zylo.com",
+    )
+    assert confirmed is not None
+    assert confirmed["title"].lower() == "director of engineering"
+    assert confirmed["discovered_email"] == "nteets@zylo.com"
+    assert confirmed["linkedin_url"] == "https://linkedin.com/in/nick-teets"

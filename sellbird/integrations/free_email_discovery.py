@@ -32,6 +32,7 @@ logger = logging.getLogger("sellbird.free_email_discovery")
 
 GITHUB_API = "https://api.github.com"
 SERPER_API = "https://google.serper.dev/search"
+TINYFISH_API = "https://api.search.tinyfish.ai"
 DDG_HTML = "https://html.duckduckgo.com/html/"
 HTTP_TIMEOUT = 8.0
 
@@ -68,7 +69,8 @@ _GENERIC_INBOX_LOCALS = frozenset({
 })
 
 _LINKEDIN_TITLE_RE = re.compile(
-    r"<a[^>]+class=[\"'][^\"']*result__a[^\"']*[\"'][^>]+href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>",
+    r"<a[^>]+class=[\"'][^\"']*result__a[^\"']*[\"'][^>]+href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>"
+    r"(?:\s*<div[^>]+class=[\"'][^\"']*result__snippet[^\"']*[\"'][^>]*>(.*?)</div>)?",
     re.IGNORECASE | re.DOTALL,
 )
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -203,22 +205,23 @@ def _emails_from_github_events(events: list, domain: str) -> list[str]:
     return found
 
 
-async def discover_github_emails(
+async def discover_github_contacts(
     domain: str,
     pages: list[tuple[str, str]] | None = None,
     github_token: str = "",
     client: httpx.AsyncClient | None = None,
-) -> list[str]:
-    """Find real ``@domain`` addresses from the company's public GitHub org.
+) -> tuple[list[str], list[dict]]:
+    """Return ``(all_domain_emails, personal_commit_contacts)`` from GitHub.
 
-    Checks orgs explicitly linked from the company's website first; if none
-    are linked, tries the domain stem only when the GitHub org's ``blog``
-    field points back to ``domain`` (preventing false matches on unrelated
-    orgs with the same name).
+    Each contact dict has ``{"email", "first_name", "last_name", "github_login"}``
+    extracted directly from verified org commit authors so callers can confirm
+    their role before messaging them.
     """
+    from sellbird.collectors import people as people_mod
+
     domain = _norm_domain(domain)
     if not domain:
-        return []
+        return [], []
 
     token = (github_token or os.environ.get("GITHUB_TOKEN", "")).strip()
     headers = {
@@ -235,6 +238,28 @@ async def discover_github_emails(
         candidates.append((stem, False))
 
     found: list[str] = []
+    contacts: list[dict] = []
+    seen_contact_emails: set[str] = set()
+
+    def _record_author(email: str, name: str = "", login: str = ""):
+        email = (email or "").strip().lower()
+        if not _matches_domain(email, domain):
+            return
+        if email not in found:
+            found.append(email)
+        if not _is_personal_email(email) or email in seen_contact_emails:
+            return
+        split = people_mod.split_person_name(name) if name else None
+        if not split:
+            return
+        seen_contact_emails.add(email)
+        contacts.append({
+            "email": email,
+            "first_name": split[0],
+            "last_name": split[1],
+            "github_login": login or "",
+        })
+
     owns_client = client is None
     if owns_client:
         client = httpx.AsyncClient(timeout=HTTP_TIMEOUT, follow_redirects=True)
@@ -255,7 +280,6 @@ async def discover_github_emails(
             org_data = r.json() if r.content else {}
             if not isinstance(org_data, dict):
                 continue
-            # Unlinked stem guesses must verify via the org's own blog/email
             org_email = (org_data.get("email") or "").strip().lower()
             blog_ok = _blog_matches_domain(org_data.get("blog") or "", domain)
             email_ok = _matches_domain(org_email, domain)
@@ -265,7 +289,6 @@ async def discover_github_emails(
             if email_ok and org_email not in found:
                 found.append(org_email)
 
-            # Public org events often carry PushEvent commit author emails
             try:
                 ev_r = await client.get(
                     f"{GITHUB_API}/orgs/{slug}/events",
@@ -273,17 +296,20 @@ async def discover_github_emails(
                     headers=headers,
                 )
                 if ev_r.status_code == 200:
-                    for addr in _emails_from_github_events(ev_r.json(), domain):
-                        if addr not in found:
-                            found.append(addr)
+                    for ev in ev_r.json() or []:
+                        if not isinstance(ev, dict):
+                            continue
+                        for cm in (ev.get("payload") or {}).get("commits") or []:
+                            if not isinstance(cm, dict):
+                                continue
+                            a = cm.get("author") or {}
+                            _record_author(a.get("email") or "", a.get("name") or "")
                 elif ev_r.status_code in (403, 429):
                     break
             except Exception as e:
                 logger.debug(f"GitHub org events failed for {slug}: {e}")
 
-            # Fallback to recent commits on top 2 pushed public repos when
-            # events didn't yield a personal @domain address.
-            if not any(_is_personal_email(a) for a in found):
+            if not contacts:
                 try:
                     repos_r = await client.get(
                         f"{GITHUB_API}/orgs/{slug}/repos",
@@ -302,10 +328,11 @@ async def discover_github_emails(
                             )
                             if cm_r.status_code == 200 and isinstance(cm_r.json(), list):
                                 for cm in cm_r.json():
-                                    author = ((cm.get("commit") or {}).get("author") or {}) if isinstance(cm, dict) else {}
-                                    email = (author.get("email") or "").strip().lower()
-                                    if _matches_domain(email, domain) and email not in found:
-                                        found.append(email)
+                                    if not isinstance(cm, dict):
+                                        continue
+                                    a = (cm.get("commit") or {}).get("author") or {}
+                                    login = (cm.get("author") or {}).get("login") or ""
+                                    _record_author(a.get("email") or "", a.get("name") or "", login)
                             elif cm_r.status_code in (403, 429):
                                 break
                     elif repos_r.status_code in (403, 429):
@@ -319,7 +346,20 @@ async def discover_github_emails(
         if owns_client:
             await client.aclose()
 
-    return found
+    return found, contacts
+
+
+async def discover_github_emails(
+    domain: str,
+    pages: list[tuple[str, str]] | None = None,
+    github_token: str = "",
+    client: httpx.AsyncClient | None = None,
+) -> list[str]:
+    """Find real ``@domain`` addresses from the company's public GitHub org."""
+    emails, _ = await discover_github_contacts(
+        domain, pages=pages, github_token=github_token, client=client
+    )
+    return emails
 
 
 _DDG_UDDG_RE = re.compile(r'uddg=([^&"\']+)', re.IGNORECASE)
@@ -354,29 +394,31 @@ def parse_linkedin_people_from_ddg(
     seen: set[tuple[str, str]] = set()
 
     for m in _LINKEDIN_TITLE_RE.finditer(html or ""):
-        raw_href, raw_title = m.group(1), m.group(2)
+        raw_href, raw_title, raw_snip = m.group(1), m.group(2), m.group(3) or ""
         uddg = _DDG_UDDG_RE.search(raw_href)
         href = unescape(unquote(uddg.group(1))) if uddg else unescape(raw_href)
         if not _LINKEDIN_PROFILE_RE.match(href):
             continue
         li_url = _LINKEDIN_PROFILE_RE.match(href).group(0).rstrip("/")
         title_text = re.sub(r"\s+", " ", unescape(_TAG_RE.sub("", raw_title))).strip()
+        snip_text = re.sub(r"\s+", " ", unescape(_TAG_RE.sub("", raw_snip))).strip()
         # Strip trailing "| LinkedIn" or "- LinkedIn"
         title_text = re.sub(r"\s*[|–—-]\s*LinkedIn\s*$", "", title_text, flags=re.IGNORECASE).strip()
         if not title_text:
             continue
 
-        # Typical LinkedIn title: "Jane Doe - Co-Founder & CEO - Acme"
+        # LinkedIn title may be "Jane Doe - Co-Founder & CEO - Acme" OR just
+        # "Jane Doe" (TinyFish) with "Co-Founder at Acme" in the snippet.
         parts = [p.strip() for p in re.split(r"\s+[–—-]\s+|\s*\|\s*", title_text) if p.strip()]
-        if len(parts) < 2:
-            continue
         name_part = parts[0]
-        rest = " - ".join(parts[1:])
-        rest_low = rest.lower()
+        rest = " - ".join(parts[1:]) if len(parts) > 1 else ""
+        combined = f"{rest} {snip_text}".strip()
+        combined_low = combined.lower()
         # Must mention an executive role AND reference the company or domain stem
-        if not _EXEC_TITLE_RE.search(rest):
+        role_match = _EXEC_TITLE_RE.search(combined)
+        if not role_match:
             continue
-        if hint not in rest_low and (len(stem) < 3 or stem not in rest_low):
+        if hint not in combined_low and (len(stem) < 3 or stem not in combined_low):
             continue
 
         split = people_mod.split_person_name(name_part)
@@ -388,8 +430,7 @@ def parse_linkedin_people_from_ddg(
             continue
         seen.add(key)
 
-        role_match = _EXEC_TITLE_RE.search(rest)
-        role = parts[1][:120] if _EXEC_TITLE_RE.search(parts[1]) else (role_match.group(0) if role_match else "Founder")
+        role = parts[1][:120] if (len(parts) > 1 and _EXEC_TITLE_RE.search(parts[1])) else role_match.group(0)
         owner = bool(re.search(r"\b(founder|ceo|owner|chief executive)\b", role, re.IGNORECASE))
         people.append({
             "first_name": first,
@@ -398,7 +439,7 @@ def parse_linkedin_people_from_ddg(
             "owner": owner,
             "rank": 10 if owner else 7,
             "source": "linkedin_web_discovery",
-            "evidence": f"{first} {last} — {rest}"[:240],
+            "evidence": f"{first} {last} — {(rest or snip_text)}"[:240],
             "evidence_url": li_url,
             "linkedin_url": li_url,
         })
@@ -430,10 +471,90 @@ async def discover_decision_makers_via_web(
             await client.aclose()
 
 
+async def confirm_github_contact_role(
+    contact: dict,
+    company_name: str,
+    domain: str,
+    client: httpx.AsyncClient | None = None,
+) -> dict | None:
+    """Confirm a GitHub commit author's role & LinkedIn URL at ``company_name``.
+
+    Returns a Scout-ready member dict (with ``discovered_email`` set to their
+    verified-in-commits ``@domain`` email) when their LinkedIn snippet confirms
+    they hold a relevant leadership/engineering role at the company, or None.
+    """
+    from html import unescape
+
+    first = (contact.get("first_name") or "").strip()
+    last = (contact.get("last_name") or "").strip()
+    email = (contact.get("email") or "").strip().lower()
+    if not (first and last and email):
+        return None
+
+    domain = _norm_domain(domain)
+    hint = _clean_company_hint(company_name, domain)
+    hint_low = hint.lower()
+    stem = domain.split(".")[0].lower()
+
+    owns_client = client is None
+    if owns_client:
+        client = httpx.AsyncClient(timeout=HTTP_TIMEOUT, follow_redirects=True)
+    try:
+        q = f'"{first} {last}" "{hint}" site:linkedin.com/in'
+        html = await _ddg_search_html(q, client)
+        for m in _LINKEDIN_TITLE_RE.finditer(html or ""):
+            raw_href, raw_title, raw_snip = m.group(1), m.group(2), m.group(3) or ""
+            uddg = _DDG_UDDG_RE.search(raw_href)
+            href = unescape(unquote(uddg.group(1))) if uddg else unescape(raw_href)
+            li_m = _LINKEDIN_PROFILE_RE.match(href)
+            if not li_m:
+                continue
+            li_url = li_m.group(0).rstrip("/")
+            title_text = re.sub(r"\s+", " ", unescape(_TAG_RE.sub("", raw_title))).strip()
+            snip_text = re.sub(r"\s+", " ", unescape(_TAG_RE.sub("", raw_snip))).strip()
+            blob = f"{title_text} {snip_text}".lower()
+            if first.lower() not in blob or last.lower() not in blob:
+                continue
+            if hint_low not in blob and (len(stem) < 3 or stem not in blob):
+                continue
+            # Extract role: prefer executive/lead title, else engineering/product title
+            role_m = _EXEC_TITLE_RE.search(f"{title_text} {snip_text}") or re.search(
+                r"\b(director of engineering|engineering manager|principal engineer|"
+                r"staff engineer|lead engineer|tech lead|head of engineering|"
+                r"architect|senior software engineer|software engineer)\b",
+                f"{title_text} {snip_text}",
+                re.IGNORECASE,
+            )
+            if not role_m:
+                continue
+            role = role_m.group(0).strip()
+            owner = bool(re.search(r"\b(founder|ceo|owner|chief executive)\b", role, re.IGNORECASE))
+            return {
+                "first_name": first,
+                "last_name": last,
+                "title": role,
+                "owner": owner,
+                "rank": 10 if owner else 6,
+                "source": "github_confirmed",
+                "evidence": f"GitHub commit ({email}) + LinkedIn: {role} at {hint}"[:240],
+                "evidence_url": li_url,
+                "linkedin_url": li_url,
+                "discovered_email": email,
+            }
+        return None
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
 async def _ddg_search_html(query: str, client: httpx.AsyncClient) -> str:
-    """Search public web results: uses Serper JSON API when SERPER_API_KEY
-    is configured (reliable, 2,500 free Google queries), else falls back to
-    DuckDuckGo public HTML."""
+    """Search public web results in priority order:
+    1. Serper JSON API (SERPER_API_KEY)
+    2. TinyFish Search API (TINYFISH_API_KEY — free, 30 req/min)
+    3. DuckDuckGo public HTML fallback.
+    """
+    from html import escape as html_escape
+
     serper_key = os.environ.get("SERPER_API_KEY", "").strip()
     if serper_key:
         try:
@@ -446,9 +567,9 @@ async def _ddg_search_html(query: str, client: httpx.AsyncClient) -> str:
                 data = r.json()
                 parts = []
                 for item in data.get("organic") or []:
-                    link = item.get("link") or ""
-                    title = item.get("title") or ""
-                    snippet = item.get("snippet") or ""
+                    link = html_escape(str(item.get("link") or ""), quote=True)
+                    title = html_escape(str(item.get("title") or ""))
+                    snippet = html_escape(str(item.get("snippet") or ""))
                     parts.append(
                         f'<a class="result__a" href="{link}">{title}</a>'
                         f'<div class="result__snippet">{snippet}</div>'
@@ -457,6 +578,31 @@ async def _ddg_search_html(query: str, client: httpx.AsyncClient) -> str:
                     return "\n".join(parts)
         except Exception as e:
             logger.debug(f"Serper search failed for {query!r}: {e}")
+
+    tinyfish_key = os.environ.get("TINYFISH_API_KEY", "").strip()
+    if tinyfish_key:
+        try:
+            r = await client.get(
+                f"{TINYFISH_API}?query={quote_plus(query)}",
+                headers={"X-API-Key": tinyfish_key, "Accept": "application/json"},
+            )
+            if r.status_code == 200:
+                data = r.json()
+                parts = []
+                for item in (data.get("results") or []) if isinstance(data, dict) else []:
+                    if not isinstance(item, dict):
+                        continue
+                    link = html_escape(str(item.get("url") or item.get("link") or ""), quote=True)
+                    title = html_escape(str(item.get("title") or ""))
+                    snippet = html_escape(str(item.get("snippet") or item.get("description") or ""))
+                    parts.append(
+                        f'<a class="result__a" href="{link}">{title}</a>'
+                        f'<div class="result__snippet">{snippet}</div>'
+                    )
+                if parts:
+                    return "\n".join(parts)
+        except Exception as e:
+            logger.debug(f"TinyFish search failed for {query!r}: {e}")
 
     try:
         r = await client.get(

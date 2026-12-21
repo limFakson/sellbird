@@ -50,7 +50,8 @@ from sellbird.integrations.email_finder import (
     site_email_evidence, verify_published_address,
 )
 from sellbird.integrations.free_email_discovery import (
-    discover_decision_makers_via_web, discover_public_emails,
+    confirm_github_contact_role, discover_decision_makers_via_web,
+    discover_github_contacts, discover_public_emails,
 )
 from sellbird.integrations.linkedin import LinkedInAutomation
 from sellbird.models.company import Company
@@ -1720,6 +1721,32 @@ Respond ONLY with the JSON array."""
                         )
                 except Exception as e:
                     logger.debug(f"Decision-maker web discovery failed for {domain}: {e}")
+
+            # Check verified GitHub org commit authors: keep their real
+            # @domain addresses and confirm their role via LinkedIn snippets.
+            try:
+                gh_emails, gh_contacts = await discover_github_contacts(domain, pages=site["pages"])
+                for addr in gh_emails:
+                    if addr not in addresses:
+                        addresses.append(addr)
+                existing_names = {
+                    ((m.get("first_name") or "").lower(), (m.get("last_name") or "").lower())
+                    for m in found
+                }
+                for gc in gh_contacts[:3]:
+                    key_pair = (gc["first_name"].lower(), gc["last_name"].lower())
+                    if key_pair in existing_names:
+                        continue
+                    confirmed = await confirm_github_contact_role(gc, site_name or domain, domain)
+                    if confirmed:
+                        found.append(confirmed)
+                        existing_names.add(key_pair)
+                        logger.info(
+                            f"Scout: Confirmed GitHub author {confirmed['first_name']} "
+                            f"{confirmed['last_name']} ({confirmed['title']}) at {self._host(domain)}"
+                        )
+            except Exception as e:
+                logger.debug(f"GitHub contact confirmation failed for {domain}: {e}")
 
         if found and allow_pub_mx and not _has_verifier(getattr(self, "env", None)):
             key = self._host(domain)
